@@ -31,6 +31,7 @@ interface MockBot {
   api: {
     sendMessage: MockFn;
     editMessageText: MockFn;
+    deleteMessage: MockFn;
   };
 }
 
@@ -52,6 +53,7 @@ describe("ResponseStreamer", () => {
       api: {
         sendMessage: vi.fn().mockResolvedValue({ message_id: 100 }),
         editMessageText: vi.fn().mockResolvedValue(undefined),
+        deleteMessage: vi.fn().mockResolvedValue(undefined),
       },
     };
     chatId = 12345;
@@ -102,30 +104,31 @@ describe("ResponseStreamer", () => {
     await streamer.start(1);
     streamer.appendThinking("Step 1: ");
     streamer.appendThinking("Step 2: ");
-    expect(streamer["state"]?.thinkingText).toBe("Step 1: Step 2: ");
+    expect(streamer["state"]?.thinkingRendered).toBe("Step 1: Step 2: ");
     expect(streamer["state"]?.hasShownThinking).toBe(true);
   });
 
-  it("should send thinking as 💭 messages on timer", async () => {
+  it("should render thinking as a live blockquote in the progress message", async () => {
     await streamer.start(1);
     streamer.appendThinking("Step 1 ");
     streamer.appendThinking("Step 2 ");
     expect(bot.api.sendMessage).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(600);
-    expect(bot.api.sendMessage).toHaveBeenCalledTimes(2);
-    const call = bot.api.sendMessage.mock.calls[1];
-    expect(call[0]).toBe(chatId);
-    expect(call[1]).toBe("💭 Step 1 Step 2 ");
-    expect(call[2]?.parse_mode).toBe("HTML");
+    await vi.advanceTimersByTimeAsync(1000);
+    const call = bot.api.editMessageText.mock.calls.find((c: unknown[]) => c[1] === 100);
+    expect(call).toBeDefined();
+    expect(call[2]).toContain("💭");
+    expect(call[2]).toContain("Step 1 Step 2");
+    expect(call[2]).toContain("<blockquote expandable>");
+    expect(call[3]?.parse_mode).toBe("HTML");
   });
 
-  it("should update progress to 💭 thinking indicator", async () => {
+  it("should update progress to a collapsed thinking indicator between flushes", async () => {
     await streamer.start(1);
     streamer.appendThinking("thinking...");
-    await vi.advanceTimersByTimeAsync(600);
-    expect(bot.api.editMessageText).toHaveBeenCalledWith(
-      chatId, 100, "💭 Réflexion…", expect.anything(),
-    );
+    await vi.advanceTimersByTimeAsync(1000);
+    const call = bot.api.editMessageText.mock.calls.find((c: unknown[]) => c[1] === 100);
+    expect(call).toBeDefined();
+    expect(call[2]).toContain("💭");
   });
 
   it("should send tool entry immediately", async () => {
@@ -136,7 +139,7 @@ describe("ResponseStreamer", () => {
     expect(bot.api.sendMessage).toHaveBeenCalledTimes(2);
     const call = bot.api.sendMessage.mock.calls[1];
     expect(call[0]).toBe(chatId);
-    expect(call[1]).toBe("📖 read src/index.ts");
+    expect(call[1]).toBe("📖 <b>read</b> src/index.ts");
   });
 
   it("should accumulate multiple tool entries", async () => {
@@ -154,7 +157,7 @@ describe("ResponseStreamer", () => {
     streamer.appendResponse("Sent at the end only.");
     expect(bot.api.sendMessage).toHaveBeenCalledTimes(1);
     await streamer.finalize("", "5s");
-    expect(bot.api.sendMessage).toHaveBeenCalledTimes(3);
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(2);
     const resp = bot.api.sendMessage.mock.calls[1];
     expect(resp[0]).toBe(chatId);
     expect(resp[1]).toBe("Full response content. Sent at the end only.");
@@ -170,16 +173,24 @@ describe("ResponseStreamer", () => {
     expect(resp[2]?.parse_mode).toBe("HTML");
   });
 
-  it("should send thinking first then response at finalize", async () => {
+  it("should render markdown in the response at finalize", async () => {
+    await streamer.start(1);
+    streamer.appendResponse("Voici **le gras** et un `code`.");
+    await streamer.finalize("", "5s");
+    const resp = bot.api.sendMessage.mock.calls[1];
+    expect(resp[1]).toBe("Voici <b>le gras</b> et un <code>code</code>.");
+    expect(resp[2]?.parse_mode).toBe("HTML");
+  });
+
+  it("should render thinking first then response at finalize", async () => {
     await streamer.start(1);
     streamer.appendThinking("Step 1: thinking...");
     streamer.appendResponse("Final answer here.");
     expect(bot.api.sendMessage).toHaveBeenCalledTimes(1);
     await streamer.finalize("", "5s");
-    expect(bot.api.sendMessage).toHaveBeenCalledTimes(4);
-    const think = bot.api.sendMessage.mock.calls[1];
-    expect(think[1]).toContain("💭");
-    const resp = bot.api.sendMessage.mock.calls[2];
+    const think = bot.api.editMessageText.mock.calls.find((c: unknown[]) => c[1] === 100 && String(c[2]).includes("💭"));
+    expect(think).toBeDefined();
+    const resp = bot.api.sendMessage.mock.calls[1];
     expect(resp[1]).toBe("Final answer here.");
   });
 
@@ -211,16 +222,17 @@ describe("ResponseStreamer", () => {
     expect(streamer["state"]?.accumulatedText).toBe("");
   });
 
-  it("should send footer with cost", async () => {
+  it("should edit the progress message into a footer with cost", async () => {
     await streamer.start(1);
     streamer.setUsage({ inputTokens: 500, outputTokens: 100, cost: 0.05 });
     await streamer.finalize("", "5s");
 
-    const footerCall = bot.api.sendMessage.mock.calls.find(
-      (c: unknown[]) => c[0] === chatId && typeof c[1] === "string" && c[1].includes("💰")
+    const footerCall = bot.api.editMessageText.mock.calls.find(
+      (c: unknown[]) => c[0] === chatId && typeof c[2] === "string" && c[2].includes("💰")
     );
     expect(footerCall).toBeDefined();
-    expect(footerCall[1]).toContain("$0.0500");
+    expect(footerCall[2]).toContain("$0.05");
+    expect(footerCall[2]).toContain("500→100 tok");
   });
 
   it("should send footer without cost", async () => {
@@ -228,11 +240,11 @@ describe("ResponseStreamer", () => {
     streamer.setUsage({ inputTokens: 500, outputTokens: 100, cost: 0 });
     await streamer.finalize("", "5s");
 
-    const footerCall = bot.api.sendMessage.mock.calls.find(
-      (c: unknown[]) => c[0] === chatId && typeof c[1] === "string" && (c[1].includes("⏱") || c[1].includes("⏱️"))
+    const footerCall = bot.api.editMessageText.mock.calls.find(
+      (c: unknown[]) => c[0] === chatId && typeof c[2] === "string" && (c[2].includes("🕒") || c[2].includes("⏱"))
     );
     expect(footerCall).toBeDefined();
-    expect(footerCall[1]).not.toContain("💰");
+    expect(footerCall[2]).not.toContain("💰");
   });
 
   it("should not send anything on flushNow when no thinking", async () => {
@@ -245,15 +257,16 @@ describe("ResponseStreamer", () => {
     await streamer.start(1);
     streamer.appendThinking("Pending thought");
     await streamer.flushNow();
-    expect(bot.api.sendMessage).toHaveBeenCalledTimes(2);
-    const call = bot.api.sendMessage.mock.calls[1];
-    expect(call[1]).toBe("💭 Pending thought");
+    const call = bot.api.editMessageText.mock.calls.find((c: unknown[]) => c[1] === 100);
+    expect(call).toBeDefined();
+    expect(call[2]).toContain("💭");
+    expect(call[2]).toContain("Pending thought");
   });
 
   it("should send nothing after finalize when no response", async () => {
     await streamer.start(1);
     await streamer.finalize("", "5s");
-    expect(bot.api.sendMessage).toHaveBeenCalledTimes(2);
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(1);
   });
 
   it("should split long response into multiple messages at finalize", async () => {
@@ -261,21 +274,38 @@ describe("ResponseStreamer", () => {
     const longText = "a".repeat(5000);
     streamer.appendResponse(longText);
     await streamer.finalize("", "5s");
-    expect(bot.api.sendMessage).toHaveBeenCalledTimes(4);
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(3);
     const chunk1 = bot.api.sendMessage.mock.calls[1][1];
     const chunk2 = bot.api.sendMessage.mock.calls[2][1];
     expect(chunk1 + chunk2).toBe(longText);
   });
 
-  it("should edit progress to ✅ Terminé on finalize", async () => {
+  it("should edit progress into the footer on finalize", async () => {
     await streamer.start(1);
     await streamer.finalize("", "5s");
-    expect(bot.api.editMessageText).toHaveBeenCalledWith(chatId, 100, "✅ Terminé");
+    expect(bot.api.editMessageText).toHaveBeenCalledWith(chatId, 100, "✅ 🕒 5s");
   });
 
-  it("should edit progress to ⏹️ on abort", async () => {
+  it("should include the model in the footer", async () => {
+    await streamer.start(1);
+    await streamer.finalize("", "5s", { model: "glm-5-3-flash" });
+    expect(bot.api.editMessageText).toHaveBeenCalledWith(
+      chatId, 100, "✅ 🧠 glm-5-3-flash · 🕒 5s",
+    );
+  });
+
+  it("should delete the progress message on abort", async () => {
     await streamer.start(1);
     streamer.abort();
+    expect(bot.api.deleteMessage).toHaveBeenCalledWith(chatId, 100);
+  });
+
+  it("should fall back to ⏹️ Annulé when the progress message cannot be deleted", async () => {
+    await streamer.start(1);
+    bot.api.deleteMessage = vi.fn().mockRejectedValue(new Error("message can't be deleted"));
+    streamer.abort();
+    await Promise.resolve();
+    await Promise.resolve();
     expect(bot.api.editMessageText).toHaveBeenCalledWith(chatId, 100, "⏹️ Annulé");
   });
 });

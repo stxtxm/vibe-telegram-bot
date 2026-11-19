@@ -1,10 +1,15 @@
 import { type Bot, type Context, InlineKeyboard } from "grammy";
 import { logger } from "../utils/logger.js";
+import { markdownToTelegramHtml, escapeHtml } from "./render.js";
+
+// Re-exported for callers/tests that only import from stream.js
+export { escapeHtml };
 
 const TEXT_LIMIT = 3_800;
-const THINKING_FLUSH_MS = 600;
-const RESPONSE_FLUSH_MS = 1200;
-const RESPONSE_EDIT_LIMIT = 3800;
+const THINKING_DISPLAY_LIMIT = 3_400;
+const THINKING_FLUSH_MS = 1_000;
+const RESPONSE_FLUSH_MS = 1_200;
+const RESPONSE_EDIT_LIMIT = 3_800;
 
 interface UsageData {
   inputTokens: number;
@@ -20,19 +25,32 @@ interface ToolEntry {
 interface StreamState {
   chatId: number;
   generation: number;
+  /** Single live message used as run header: "⏳ En cours…" grows into the
+   *  thinking blockquote, and is finally edited into the stats footer. */
   progressMessageId: number | null;
   responseMessageId: number | null;
-  toolMessageIds: number[];
-  thinkingText: string;
-  thinkingLastSentLength: number;
-  accumulatedText: string;
+  thinkingRendered: string;
   toolEntries: ToolEntry[];
+  toolMessageIds: number[];
+  accumulatedText: string;
   hasShownThinking: boolean;
   thinkingFlushTimer: ReturnType<typeof setTimeout> | null;
   responseFlushTimer: ReturnType<typeof setTimeout> | null;
   lastSentLength: number;
   usage: UsageData | null;
   isActive: boolean;
+}
+
+export interface FinalizeOptions {
+  model?: string;
+  cancelled?: boolean;
+}
+
+/** opencode-style token formatting: 1.2M / 12K / 42 */
+export function formatTokenCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(n);
 }
 
 export class ResponseStreamer {
@@ -53,17 +71,20 @@ export class ResponseStreamer {
     return p;
   }
 
+  private stopKeyboard(): InlineKeyboard {
+    return new InlineKeyboard().text("⏹️ Stop", `abort:${this.state?.generation ?? 0}`);
+  }
+
   start(generation: number, replyToMessageId?: number): Promise<number> {
     this.state = {
       chatId: this.chatId,
       generation,
       progressMessageId: null,
       responseMessageId: null,
-      toolMessageIds: [],
-      thinkingText: "",
-      thinkingLastSentLength: 0,
-      accumulatedText: "",
+      thinkingRendered: "",
       toolEntries: [],
+      toolMessageIds: [],
+      accumulatedText: "",
       hasShownThinking: false,
       thinkingFlushTimer: null,
       responseFlushTimer: null,
@@ -71,8 +92,7 @@ export class ResponseStreamer {
       usage: null,
       isActive: true,
     };
-    const abortKb = new InlineKeyboard().text("⏹️ Stop", `abort:${generation}`);
-    const extra: Record<string, unknown> = { reply_markup: abortKb };
+    const extra: Record<string, unknown> = { reply_markup: this.stopKeyboard() };
     if (replyToMessageId) {
       extra.reply_to_message_id = replyToMessageId;
     }
@@ -114,16 +134,19 @@ export class ResponseStreamer {
 
   appendThinking(text: string): void {
     if (!this.state?.isActive) return;
-    this.state.thinkingText += text;
     this.state.hasShownThinking = true;
+    this.state.thinkingRendered += text;
     this.scheduleThinkingFlush();
   }
 
   addToolEntry(icon: string, label: string): void {
     if (!this.state?.isActive) return;
+    // Ephemeral one-liners (like opencode); deleted at finalize.
     this.state.toolEntries.push({ icon, label });
-    // Like opencode: each tool as a new message at bottom, ephemeral
-    const text = `${icon} ${escapeHtml(label.slice(0, 300))}`;
+    const sp = label.indexOf(" ");
+    const tool = sp > 0 ? label.slice(0, sp) : label;
+    const rest = sp > 0 ? ` ${label.slice(sp + 1)}` : "";
+    const text = `${icon} <b>${escapeHtml(tool)}</b>${escapeHtml(rest.slice(0, 300))}`;
     this.enqueue(async () => {
       if (!this.state?.isActive) return;
       try {
@@ -162,6 +185,45 @@ export class ResponseStreamer {
     }, RESPONSE_FLUSH_MS);
   }
 
+  /** Live thinking render inside the progress message: status header +
+   *  collapsed expandable blockquote (Telegram collapses it by default). */
+  private renderThinkingHtml(s: StreamState): string {
+    const shown = s.thinkingRendered.slice(0, THINKING_DISPLAY_LIMIT);
+    const more = s.thinkingRendered.length > THINKING_DISPLAY_LIMIT ? "\n…" : "";
+    return `💭 <b>Réflexion</b>\n<blockquote expandable>${escapeHtml(shown + more)}</blockquote>`;
+  }
+
+  /** Live thinking render (must run OUTSIDE the task queue when finalize calls it). */
+  private async renderThinkingNow(): Promise<void> {
+    const s = this.state;
+    if (!s) return;
+    if (s.thinkingFlushTimer) s.thinkingFlushTimer = null; // timer fired or finalize path
+    if (!s.hasShownThinking || s.thinkingRendered.trim() === "") return;
+
+    if (s.progressMessageId) {
+      try {
+        // reply_markup re-attached on every edit, otherwise Telegram clears it
+        await this.bot.api.editMessageText(s.chatId, s.progressMessageId, this.renderThinkingHtml(s), {
+          parse_mode: "HTML",
+          reply_markup: this.stopKeyboard(),
+        } as never);
+        return;
+      } catch { /* fall through */ }
+    }
+
+    // No progress message to edit — escalate thinking as its own message
+    const html = this.renderThinkingHtml(s);
+    const mid = await this.sendHtml(html);
+    if (mid && s.progressMessageId === null) {
+      // becomes the live message until finalize
+      s.progressMessageId = mid;
+    }
+  }
+
+  private async flushThinking(): Promise<void> {
+    return this.enqueue(() => this.renderThinkingNow());
+  }
+
   private async flushResponse(): Promise<void> {
     return this.enqueue(async () => {
       const s = this.state;
@@ -170,14 +232,16 @@ export class ResponseStreamer {
         s.responseFlushTimer = null;
         return;
       }
-      // Defer response streaming while thinking is still flushing (like opencode)
-      if (s.thinkingText.length > 0 && s.thinkingLastSentLength < s.thinkingText.length) {
+      // Defer response streaming while thinking is still buffering (like opencode:
+      // one message changes at a time so edits never race).
+      if (s.hasShownThinking && s.thinkingFlushTimer) {
         s.responseFlushTimer = null;
+        this.scheduleResponseFlush();
         return;
       }
       const display = s.accumulatedText.slice(0, RESPONSE_EDIT_LIMIT);
       const suffix = s.accumulatedText.length > RESPONSE_EDIT_LIMIT ? " …" : "";
-      const html = escapeHtml(display + suffix);
+      const html = markdownToTelegramHtml(display + suffix);
       try {
         if (s.responseMessageId) {
           await this.bot.api.editMessageText(s.chatId, s.responseMessageId, html, {
@@ -205,43 +269,15 @@ export class ResponseStreamer {
     });
   }
 
-  private async flushThinking(): Promise<void> {
-    return this.enqueue(async () => {
-      const s = this.state;
-      if (!s || !s.isActive) return;
-      if (s.thinkingText.length <= s.thinkingLastSentLength) return;
-
-      const newText = s.thinkingText.slice(s.thinkingLastSentLength);
-      s.thinkingLastSentLength = s.thinkingText.length;
-
-      if (!newText) return;
-
-      const escaped = escapeHtml(newText);
-      const chunks = chunkText(escaped, TEXT_LIMIT);
-      for (const chunk of chunks) {
-        await this.sendHtml(`💭 ${chunk}`);
-      }
-
-      if (s.progressMessageId) {
-        const ctxWarn = this.contextChars > 40_000
-          ? ` [${(this.contextChars / 1000).toFixed(0)}K]`
-          : "";
-        this.bot.api.editMessageText(s.chatId, s.progressMessageId, `💭 Réflexion…${ctxWarn}`, {
-          reply_markup: new InlineKeyboard().text("Abort", `abort:${s.generation}`),
-        }).catch(() => {});
-      }
-    });
-  }
-
   setUsage(usage: UsageData): void {
     if (!this.state?.isActive) return;
     this.state.usage = usage;
   }
 
-  async finalize(toolSummary: string, duration: string): Promise<void> {
+  async finalize(_toolSummary: string, duration: string, opts?: FinalizeOptions): Promise<void> {
     const s = this.state;
     if (!s) { logger.debug("[Stream] finalize: no state"); return; }
-    logger.debug(`[Stream] finalize: acc=${s.accumulatedText.length} chars, thinking=${s.thinkingText.length}`);
+    logger.debug(`[Stream] finalize: acc=${s.accumulatedText.length} chars, thinking=${s.thinkingRendered.length}`);
 
     this.cancelTimers();
     this.cleanup();
@@ -249,83 +285,52 @@ export class ResponseStreamer {
     await this.enqueue(async () => {
       if (!this.state) return;
 
-      // Flush remaining thinking
-      if (this.state.thinkingText.length > this.state.thinkingLastSentLength) {
-        const newText = this.state.thinkingText.slice(this.state.thinkingLastSentLength);
-        this.state.thinkingLastSentLength = this.state.thinkingText.length;
-        if (newText) {
-          const escaped = escapeHtml(newText);
-          const chunks = chunkText(escaped, TEXT_LIMIT);
-          for (const chunk of chunks) {
-            await this.sendHtml(`💭 ${chunk}`);
-          }
-        }
-      }
+      // Final thinking render (live message holds the full reasoning).
+      // Direct call: we are already inside the queue, enqueueing again would deadlock.
+      await this.renderThinkingNow();
 
       // Flush all accumulated response - downwards streaming (responseMessageId at bottom)
       if (this.state.accumulatedText.length > 0) {
-        const escaped = escapeHtml(this.state.accumulatedText);
-        const chunks = chunkText(escaped, TEXT_LIMIT);
+        const chunks = chunkText(this.state.accumulatedText, TEXT_LIMIT);
         if (this.state.responseMessageId) {
           // Already streaming downwards - edit final first chunk
           try {
-            await this.bot.api.editMessageText(this.chatId, this.state.responseMessageId, chunks[0], { parse_mode: "HTML" } as never);
+            await this.bot.api.editMessageText(this.chatId, this.state.responseMessageId, markdownToTelegramHtml(chunks[0] ?? ""), { parse_mode: "HTML" } as never);
           } catch {
-            try { await this.bot.api.editMessageText(this.chatId, this.state.responseMessageId, chunks[0]); } catch { /* ignore */ }
+            try { await this.bot.api.editMessageText(this.chatId, this.state.responseMessageId, chunks[0] ?? ""); } catch { /* ignore */ }
           }
           for (let i = 1; i < chunks.length; i++) {
-            await this.sendHtml(chunks[i]);
+            await this.sendHtml(markdownToTelegramHtml(chunks[i] ?? ""));
           }
         } else {
           // No streaming yet - create response message(s) at bottom
           for (const chunk of chunks) {
-            const mid = await this.sendHtml(chunk);
+            const mid = await this.sendHtml(markdownToTelegramHtml(chunk));
             if (!this.state.responseMessageId && mid) this.state.responseMessageId = mid;
           }
         }
-        // Mark progress as done (keep at top)
-        if (this.state.progressMessageId) {
-          try {
-            await this.bot.api.editMessageText(this.chatId, this.state.progressMessageId, "✅ Terminé");
-          } catch { /* ignore */ }
-        }
-      } else if (this.state.progressMessageId) {
-        try {
-          await this.bot.api.editMessageText(this.chatId, this.state.progressMessageId, "✅ Terminé");
-        } catch { /* ignore */ }
       }
 
-      // Delete all ephemeral tool messages (including bash) like opencode - leave only model messages
+      // Ephemeral tool lines are deleted (like opencode): only model output remains
       for (const mid of this.state.toolMessageIds) {
         try { await this.bot.api.deleteMessage(this.chatId, mid); } catch { /* ignore */ }
       }
       this.state.toolMessageIds = [];
 
-      // Send footer
-      this.appendFooter(toolSummary, duration);
+      // Progress message becomes the run footer: ✅/⏹️ · model · duration · tokens · cost
+      const footer = buildFooter(duration, this.state.usage, opts);
+      if (this.state.progressMessageId) {
+        try {
+          await this.bot.api.editMessageText(this.chatId, this.state.progressMessageId, footer);
+          return;
+        } catch { /* message gone: fall through to a standalone footer */ }
+      }
+      this.bot.api.sendMessage(this.chatId, footer).catch(() => {});
     });
   }
 
-  private appendFooter(_toolSummary: string, duration: string): void {
-    const s = this.state;
-    if (!s) return;
-
-    const stats: string[] = [];
-    if (s.usage) {
-      const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
-      stats.push(`📊 ${fmt(s.usage.inputTokens)}→${fmt(s.usage.outputTokens)} tok`);
-      if (s.usage.cost > 0) {
-        stats.push(`💰 $${s.usage.cost.toFixed(4)}`);
-      }
-    }
-    stats.push(`⏱ ${duration}`);
-    const footer = stats.join(" · ");
-
-    this.bot.api.sendMessage(this.chatId, footer).catch(() => {});
-  }
-
   cancelWithAccumulated(): Promise<void> {
-    return this.finalize("", "");
+    return this.finalize("", "", { cancelled: true });
   }
 
   abort(): void {
@@ -333,7 +338,9 @@ export class ResponseStreamer {
     if (!s) return;
     this.cancelTimers();
     if (s.progressMessageId) {
-      this.bot.api.editMessageText(s.chatId, s.progressMessageId, "⏹️ Annulé").catch(() => {});
+      this.bot.api.deleteMessage(this.chatId, s.progressMessageId).catch(() => {
+        this.bot.api.editMessageText(s.chatId, s.progressMessageId as number, "⏹️ Annulé").catch(() => {});
+      });
     }
     this.cleanup();
   }
@@ -341,7 +348,7 @@ export class ResponseStreamer {
   flushNow(): Promise<void> {
     if (!this.state) return Promise.resolve();
     this.cancelTimers();
-    if (this.state.thinkingText.length > this.state.thinkingLastSentLength) {
+    if (this.state.hasShownThinking) {
       return this.flushThinking();
     }
     return Promise.resolve();
@@ -376,6 +383,19 @@ export class ResponseStreamer {
     }
     return null;
   }
+}
+
+/** opencode-style run footer, edited into (or sent under) the run header. */
+export function buildFooter(duration: string, usage: UsageData | null, opts?: FinalizeOptions): string {
+  const prefix = opts?.cancelled ? "⏹️ Annulé" : "✅";
+  const parts: string[] = [];
+  if (opts?.model) parts.push(`🧠 ${opts.model}`);
+  if (duration) parts.push(`🕒 ${duration}`);
+  if (usage) {
+    parts.push(`📊 ${formatTokenCount(usage.inputTokens)}→${formatTokenCount(usage.outputTokens)} tok`);
+    if (usage.cost > 0) parts.push(`💰 $${usage.cost.toFixed(2)}`);
+  }
+  return parts.length > 0 ? `${prefix} ${parts.join(" · ")}` : prefix;
 }
 
 export function chunkText(text: string, limit: number): string[] {
@@ -423,10 +443,6 @@ export function splitMessage(text: string, max = 4096): string[] {
   return out;
 }
 
-export function escapeHtml(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
 export function escapeMarkdown(text: string): string {
-  return text.replace(/([_*[\]()~`>#+\-=|{}.!])/g, "\\$1");
+  return text.replace(/[_*[\]()~`>#+=|{}.!\\-]/g, "\\$&");
 }

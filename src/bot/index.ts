@@ -27,6 +27,37 @@ const RETRYABLE_ERRORS = [
   "RPC -32603",
 ];
 
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { relative as relativePath } from 'node:path';
+const execFileAsync = promisify(execFile);
+
+// Branch of each cwd, cached (git rev-parse is not free; the pinned message
+// renders often). null = not a git repo or detached HEAD.
+const branchCache = new Map<string, string | null>();
+async function cachedGitBranch(cwd: string): Promise<string | null> {
+  const hit = branchCache.get(cwd);
+  if (hit !== undefined) return hit;
+  let branch: string | null = null;
+  try {
+    const { stdout } = await execFileAsync("git", ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], { timeout: 5_000 });
+    branch = stdout.trim() || null;
+    if (branch === "HEAD") branch = null;
+  } catch { /* not a git repo */ }
+  branchCache.set(cwd, branch);
+  return branch;
+}
+
+function relativeToCwd(cwd: string, file: string): string {
+  if (!file) return "?";
+  try {
+    const rel = relativePath(cwd, file);
+    return rel && !rel.startsWith("..") ? rel : basename(file);
+  } catch {
+    return basename(file);
+  }
+}
+
 const TOOL_EMOJI: Record<string, string> = {
   read: "📖", write: "✍️", edit: "✏️", bash: "💻",
   grep: "🔍", search: "🔍", glob: "📁", file: "📄",
@@ -40,7 +71,7 @@ import {
   QUESTION_CUSTOM, QUESTION_SKIP,
 } from "./menus.js";
 import { KeyboardManager, mapReplyKeyboardText } from "./keyboard.js";
-import { ResponseStreamer } from "./stream.js";
+import { ResponseStreamer, formatTokenCount } from "./stream.js";
 
 /** Live prompt-activity flag, read by the auto-updater before restarting the
  *  process (never restart mid-prompt). Safe module-scoped: the PID lock file
@@ -115,9 +146,10 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
 
   // Pinned status message (Phase 3a)
   let pinnedMessageId: number | null = null;
+  let lastRenderedPinned: string | null = null;
 
   // Tool call tracking for pinned message (mutable references for handleAcpNotification)
-  const changedFiles = new Set<string>();
+  const changedFiles = new Map<string, { additions: number; deletions: number }>();
   const toolCountWrapper = { n: 0 };
 
   // Active question state
@@ -240,62 +272,66 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     const thinking = session.configOptions?.find((o) => o.id === "thinking")?.currentValue || "?";
     const usage = responseStreamer.usage;
 
-    const lines: string[] = [
-      `📌 **${escapeMarkdown(title)}**`,
-    ];
+    // opencode-style pinned status: plain text (no markdown noise), edited in
+    // place, skipped when the rendered content is unchanged.
+    const lines: string[] = [title];
 
-    // Project + branch like opencode's pinned
-    let branch: string | null = null;
-    try {
-      const { execSync } = await import("node:child_process");
-      branch = execSync(`git -C "${cwd}" rev-parse --abbrev-ref HEAD 2>/dev/null`, { encoding: "utf8" }).trim() || null;
-      if (branch === "HEAD") branch = null;
-    } catch { /* not a git repo */ }
-    const projectLine = branch ? `📁 \`${escapeMarkdown(cwd)}\` : \`${escapeMarkdown(branch)}\`` : `📁 \`${escapeMarkdown(cwd)}\``;
-    lines.push(projectLine);
-    lines.push(`🎯 \`${escapeMarkdown(model)}\`  ⚙️ \`${escapeMarkdown(mode)}\`  💭 \`${escapeMarkdown(thinking)}\``);
-
-    if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
-      const total = usage.inputTokens + usage.outputTokens;
-      const pct = total > 0 ? ` (${Math.round((total / 200000) * 100)}%)` : "";
-      lines.push(`📊 ${usage.inputTokens}→${usage.outputTokens} tok${pct}${usage.cost > 0 ? `  💰 $${usage.cost.toFixed(4)}` : ""}`);
-    }
+    const branch = await cachedGitBranch(cwd);
+    lines.push(branch ? `Projet : ${cwd} (${branch})` : `Projet : ${cwd}`);
+    lines.push(`Modèle : ${model}`);
+    lines.push(`Mode : ${mode} · Thinking : ${thinking}`);
 
     contextChars = acpClient.contextChars;
     contextMessages = acpClient.contextMessages;
     if (contextChars > 0) {
-      const pct = Math.round((contextChars / 200000) * 100);
-      let ctxLine = `📐 ${(contextChars / 1000).toFixed(0)}K / 200K (${pct}%)`;
+      const pct = Math.round((contextChars / 200_000) * 100);
+      let ctxLine = `Contexte : ${formatTokenCount(contextChars)} / 200K (${pct}%)`;
       if (contextMessages > 0) ctxLine += ` · ${contextMessages} msg`;
       lines.push(ctxLine);
     }
-
-    if (toolCountWrapper.n > 0 || changedFiles.size > 0) {
-      let info = `🛠️ ${toolCountWrapper.n} tool${toolCountWrapper.n !== 1 ? "s" : ""}`;
-      if (changedFiles.size > 0) {
-        const files = Array.from(changedFiles).slice(0, 5);
-        const more = changedFiles.size > 5 ? ` +${changedFiles.size - 5}` : "";
-        info += `  📄 ${files.map(f => f.split("/").pop()).join(", ")}${more}`;
-      }
-      lines.push(info);
+    if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
+      let usageLine = `Tokens : ${formatTokenCount(usage.inputTokens)} in · ${formatTokenCount(usage.outputTokens)} out`;
+      if (usage.cost > 0) usageLine += ` · $${usage.cost.toFixed(2)}`;
+      lines.push(usageLine);
     }
 
-    lines.push(`${busy ? "🔴 En cours…" : "🟢 Prêt"}`);
+    if (changedFiles.size > 0) {
+      lines.push("");
+      lines.push(`Fichiers (${changedFiles.size}) :`);
+      const entries = Array.from(changedFiles.entries());
+      const maxFiles = 10;
+      for (const [file, diff] of entries.slice(0, maxFiles)) {
+        const rel = relativeToCwd(cwd, file);
+        const diffParts: string[] = [];
+        if (diff.additions > 0) diffParts.push(`+${diff.additions}`);
+        if (diff.deletions > 0) diffParts.push(`-${diff.deletions}`);
+        lines.push(`  ${rel}${diffParts.length > 0 ? ` (${diffParts.join(" ")})` : ""}`);
+      }
+      if (entries.length > maxFiles) {
+        lines.push(`  ... et encore ${entries.length - maxFiles}`);
+      }
+    }
+
+    lines.push("");
+    lines.push(`Statut : actif, ${busy ? "busy" : "idle"}`);
 
     const text = lines.join("\n");
+    if (text === lastRenderedPinned) return;
+    lastRenderedPinned = text;
 
     if (pinnedMessageId !== null) {
       try {
-        await bot.api.editMessageText(chatId, pinnedMessageId, text, { parse_mode: "Markdown" });
+        await bot.api.editMessageText(chatId, pinnedMessageId, text);
         return;
       } catch {
         // Message was likely unpinned — re-send
         pinnedMessageId = null;
+        lastRenderedPinned = null;
       }
     }
 
     try {
-      const msg = await bot.api.sendMessage(chatId, text, { parse_mode: "Markdown", disable_notification: true });
+      const msg = await bot.api.sendMessage(chatId, text, { disable_notification: true });
       pinnedMessageId = msg.message_id;
       // Pin like opencode-telegram-bot does (quiet, survive restarts)
       try { await bot.api.pinChatMessage(chatId, pinnedMessageId, { disable_notification: true }); } catch { /* already pinned or no rights */ }
@@ -570,14 +606,16 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
         return;
       }
 
-      // Finalize stream with footer
+      // Finalize stream with footer (model included, like opencode's footer)
       const toolSummary = buildToolSummary(toolCallMap);
       const duration = Date.now() - promptStartTime;
       const durationStr = duration > 60_000
         ? `${Math.floor(duration / 60_000)}m ${Math.floor((duration % 60_000) / 1000)}s`
         : `${Math.floor(duration / 1000)}s`;
+      const curSession = sessionManager.getSession(sid);
+      const curModel = curSession?.models?.currentModelId;
 
-      await responseStreamer.finalize(toolSummary, durationStr);
+      await responseStreamer.finalize(toolSummary, durationStr, { model: curModel });
 
       // Phase 3b: upload written files as documents
       if (progressChatId) {
@@ -1571,13 +1609,27 @@ function todoHandler(tm?: TodoManager) {
 
 // === ACP NOTIFICATION HANDLER ===
 
+/** Count +/- lines of a write/edit input for the pinned message diff display. */
+function countLineChanges(input: Record<string, unknown>): { additions: number; deletions: number } {
+  const linesOf = (v: unknown) => (typeof v === "string" && v.length > 0 ? v.split("\n").length : 0);
+  // edit-style old/new strings
+  if (typeof input.old_string === "string" || typeof input.new_string === "string") {
+    return { additions: linesOf(input.new_string), deletions: linesOf(input.old_string) };
+  }
+  if (typeof input.before === "string" || typeof input.after === "string") {
+    return { additions: linesOf(input.after), deletions: linesOf(input.before) };
+  }
+  // write-style: whole content is added
+  return { additions: linesOf(input.content), deletions: 0 };
+}
+
 async function handleAcpNotification(
   msg: unknown,
   bot: Bot<Context>,
   appendProgress: (t: string) => void,
   setPendingPermission: (p: { id: number; sessionId: string } | null) => void,
   toolCallMap: Map<string, { name: string; kind: string; input?: Record<string, unknown> }>,
-  changedFiles: Set<string>,
+  changedFiles: Map<string, { additions: number; deletions: number }>,
   toolCountWrapper: { n: number },
   onQuestion?: (sessionId: string, questionText: string, options: string[]) => void,
   onTextChunk?: (text: string) => void,
@@ -1676,11 +1728,10 @@ async function handleAcpNotification(
         }
         toolCallMap.set(toolCallId, { name: toolName, kind, input });
         toolCountWrapper.n++;
-        // Track changed files for pinned message
-        if ((kind === "write" || kind === "edit" || toolName === "write" || toolName === "write_file" || toolName === "edit") && input.filePath) {
-          changedFiles.add(input.filePath as string);
-        } else if ((kind === "write" || kind === "edit") && input.path) {
-          changedFiles.add(input.path as string);
+        // Track changed files (+/- line counts) for the pinned message
+        const fileKey = (input.filePath || input.path) as string | undefined;
+        if (typeof fileKey === "string" && (kind === "write" || kind === "edit" || toolName === "write" || toolName === "write_file" || toolName === "edit")) {
+          changedFiles.set(fileKey, countLineChanges(input));
         }
       } else if (!existing) {
         toolCallMap.set(toolCallId, { name: toolName, kind, input: undefined });
