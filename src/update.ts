@@ -86,8 +86,19 @@ async function runUpdateCycle(opts: AutoUpdateOptions): Promise<void> {
       logger.info("[Update] dev mode — code pulled and built, restart manually (npm run dev)");
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    logger.error(`[Update] failed — keeping current build: ${msg}`);
+    const e = err as NodeJS.ErrnoException & {
+      code?: string | number; signal?: string; killed?: boolean;
+      stdout?: string | Buffer; stderr?: string | Buffer; cmd?: string;
+    };
+    const errParts = [
+      `cwd=${process.cwd()}`,
+      e.code !== undefined ? `exit=${JSON.stringify(e.code)}` : null,
+      e.signal ? `signal=${e.signal}` : null,
+      e.killed != null ? `killed=${e.killed}` : null,
+      e.stderr && String(e.stderr).trim() ? `stderr=${JSON.stringify(String(e.stderr).trim().slice(0, 300))}` : null,
+      e.stdout && String(e.stdout).trim() ? `stdout=${JSON.stringify(String(e.stdout).trim().slice(0, 300))}` : null,
+    ].filter(Boolean).join(", ");
+    logger.error(`[Update] failed — keeping current build: ${e.message} (${errParts})`);
   } finally {
     updateInFlight = false;
   }
