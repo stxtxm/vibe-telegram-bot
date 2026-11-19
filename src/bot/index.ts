@@ -163,6 +163,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   // Context metrics (from ACP stderr)
   let contextChars = 0;
   let contextMessages = 0;
+  let lastUsagePaintAt = 0;
 
   // Flag to suppress streaming notifications during auto-compact
   let isCompacting = false;
@@ -272,6 +273,13 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     const thinking = session.configOptions?.find((o) => o.id === "thinking")?.currentValue || "?";
     const usage = responseStreamer.usage;
 
+    // Live keyboard labels (model, context, mode, thinking) — opencode-style
+    keyboardManager.updateThinking(String(thinking));
+    contextChars = acpClient.contextChars;
+    contextMessages = acpClient.contextMessages;
+    keyboardManager.updateContext(contextChars, contextMessages);
+    keyboardManager.refreshKeyboard();
+
     // opencode-style pinned status: plain text (no markdown noise), edited in
     // place, skipped when the rendered content is unchanged.
     const lines: string[] = [title];
@@ -281,8 +289,6 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     lines.push(`Modèle : ${model}`);
     lines.push(`Mode : ${mode} · Thinking : ${thinking}`);
 
-    contextChars = acpClient.contextChars;
-    contextMessages = acpClient.contextMessages;
     if (contextChars > 0) {
       const pct = Math.round((contextChars / 200_000) * 100);
       let ctxLine = `Contexte : ${formatTokenCount(contextChars)} / 200K (${pct}%)`;
@@ -338,6 +344,32 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     } catch (e) {
       logger.warn("[Pinned] Failed to create pinned message:", e);
     }
+  }
+
+  // Context button: compact status reply, opencode-style context menu shortcut
+  async function contextStatusReply(ctx: Context): Promise<void> {
+    const sid = sessionManager.currentSessionId;
+    if (!sid) {
+      await ctx.reply("Aucune session. Utilise /start.");
+      return;
+    }
+    const session = sessionManager.getSession(sid);
+    const contextChars = acpClient.contextChars;
+    const contextMessages = acpClient.contextMessages;
+    const usage = responseStreamer.usage;
+    const lines: string[] = ["📊 Contexte"];
+    if (contextChars > 0) {
+      const pct = Math.round((contextChars / 200_000) * 100);
+      lines.push(`Contexte : ${formatTokenCount(contextChars)} / 200K (${pct}%)${contextMessages > 0 ? ` · ${contextMessages} msg` : ""}`);
+    }
+    if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
+      let usageLine = `Tokens : ${formatTokenCount(usage.inputTokens)} in · ${formatTokenCount(usage.outputTokens)} out`;
+      if (usage.cost > 0) usageLine += ` · $${usage.cost.toFixed(2)}`;
+      lines.push(usageLine);
+    }
+    lines.push(`Modèle : ${session?.models?.currentModelId || "?"}`);
+    lines.push(`Mode : ${session?.modes?.currentModeId || "?"}`);
+    await ctx.reply(lines.join("\n"), { reply_markup: keyboardManager.getKeyboard() });
   }
 
   // Persistent reply keyboard (Phase 3c)
@@ -440,6 +472,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
         case "mode": await modeHandler(sessionManager)(ctx); return;
         case "thinking": await thinkingHandler(sessionManager)(ctx); return;
         case "files": await filesHandler(sessionManager)(ctx); return;
+        case "context": await contextStatusReply(ctx); return;
       }
     }
 
@@ -1080,6 +1113,12 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       responseStreamer.setUsage(usage);
       keyboardManager.updateUsage(usage.inputTokens, usage.outputTokens, usage.cost);
       keyboardManager.refreshKeyboard();
+      // Live pinned repaint (throttled): tokens/context visible mid-run
+      const now = Date.now();
+      if (now - lastUsagePaintAt > 8_000) {
+        lastUsagePaintAt = now;
+        void updatePinnedMessage();
+      }
     }, (icon, label) => {
       responseStreamer.addToolEntry(icon, label);
     }).catch((err) => {
@@ -1303,9 +1342,9 @@ function startHandler(sm: SessionManager, km?: KeyboardManager) {
         `✅ **Session créée !**\n📍 Dossier : \`${s.cwd}\`\nEnvoie un message pour parler à Vibe.`,
         {
           parse_mode: "Markdown",
-          // Re-assert the persistent reply keyboard (labels are static;
-          // this repairs a stale keyboard after restarts/Telegram quirks).
-          ...(km ? { reply_markup: km.getKeyboard() } : {}),
+          // Re-assert the persistent reply keyboard (repairs a stale keyboard
+          // after restarts/Telegram quirks); labels are fetched fresh.
+          ...(km ? (km.absorbKeyboard(), { reply_markup: km.getKeyboard() }) : {}),
         },
       );
     } catch (err) {
@@ -1567,11 +1606,12 @@ const helpHandler = async (ctx: Context, km?: KeyboardManager) => {
     "**Compte**\n" +
     "/reauth - Reconnecter la clé Mistral (OAuth)\n" +
     "/setkey <clé> - Définir la clé Mistral\n\n" +
-    "*Astuce : les boutons 🎯 Modèle / ⚙️ Mode / 💭 Thinking / 📁 Fichiers du clavier " +
-    "ouvrent directement les menus — écris n'importe quel autre message pour parler à Vibe.*",
+    "*Astuce : les boutons du clavier persistent (🧠 modèle, 📊 contexte, ⚙️ mode, " +
+    "💭 thinking, 📁 fichiers) ouvrent directement les menus — le modèle et le " +
+    "contexte affichés sont toujours à jour.*",
     {
       parse_mode: "Markdown",
-      ...(km ? { reply_markup: km.getKeyboard() } : {}),
+      ...(km ? (km.absorbKeyboard(), { reply_markup: km.getKeyboard() }) : {}),
     },
   );
 };

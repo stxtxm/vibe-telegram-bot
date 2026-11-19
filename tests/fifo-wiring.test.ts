@@ -35,9 +35,13 @@ const h = vi.hoisted(() => {
     updateCwd: vi.fn(),
     updateModel: vi.fn(),
     updateMode: vi.fn(),
+    updateThinking: vi.fn(),
+    updateContext: vi.fn(),
     updateUsage: vi.fn(),
+    absorbKeyboard: vi.fn(),
     refreshKeyboard: vi.fn(),
     flushKeyboard: vi.fn(),
+    getKeyboard: vi.fn(),
   };
 
   return {
