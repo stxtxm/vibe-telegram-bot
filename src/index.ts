@@ -181,14 +181,21 @@ async function main(): Promise<void> {
 
   // Restore the previously active session: saved file first, then session
   // history (dedup), then the most recent remote sessions, then fresh.
+  const restoreOk = (cwd: string): boolean => {
+    try {
+      return !!cwd && fs.statSync(cwd).isDirectory();
+    } catch {
+      return false;
+    }
+  };
   const [saved, history] = await Promise.all([
     sessionManager.loadLastSession(),
     sessionManager.loadSessionHistory(),
   ]);
   const candidates: PersistedSession[] = [];
-  if (saved?.sessionId && saved.sessionId.length > 5) candidates.push(saved);
+  if (saved?.sessionId && saved.sessionId.length > 5 && restoreOk(saved.cwd)) candidates.push(saved);
   for (const h of history) {
-    if (h.sessionId && candidates.every((c) => c.sessionId !== h.sessionId)) {
+    if (h.sessionId && restoreOk(h.cwd) && candidates.every((c) => c.sessionId !== h.sessionId)) {
       candidates.push({ sessionId: h.sessionId, cwd: h.cwd || config.vibe.projectDir, title: h.title });
     }
   }
@@ -210,8 +217,13 @@ async function main(): Promise<void> {
     try {
       const { sessions } = await sessionManager.listSessions();
       for (const remote of sessions.slice(-4).reverse()) {
+        const dir = remote.cwd || config.vibe.projectDir;
+        if (!restoreOk(dir)) {
+          logger.warn(`[Session] Remote session ${remote.sessionId.slice(0, 8)}... cwd gone (${dir})`);
+          continue;
+        }
         try {
-          await sessionManager.loadSession(remote.sessionId, remote.cwd || config.vibe.projectDir);
+          await sessionManager.loadSession(remote.sessionId, dir);
           logger.info(`[Session] Restored most recent remote session ${remote.sessionId.slice(0, 8)}...`);
           sessionOk = true;
           break;
