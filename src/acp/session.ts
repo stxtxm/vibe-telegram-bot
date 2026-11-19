@@ -7,6 +7,8 @@ import type { ACPModel, ACPMode, ACPConfigOption, ACPSessionInfo } from "./proto
 
 const DATA_DIR = join(process.cwd(), "data");
 const LAST_SESSION_FILE = join(DATA_DIR, "last-session.json");
+const SESSION_HISTORY_FILE = join(DATA_DIR, "session-history.json");
+const SESSION_HISTORY_MAX = 25;
 
 export interface PersistedSession {
   sessionId: string;
@@ -39,9 +41,38 @@ export class SessionManager {
     try {
       const raw = await fs.readFile(LAST_SESSION_FILE, "utf-8");
       return JSON.parse(raw) as PersistedSession;
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        logger.debug("[Session] No last-session.json yet");
+      } else {
+        logger.warn(`[Session] last-session.json unreadable: ${err instanceof Error ? err.message : String(err)}`);
+      }
       return null;
     }
+  }
+
+  /** Recently active bot sessions, most recent first, for boot restore fallback. */
+  async loadSessionHistory(): Promise<PersistedSession[]> {
+    try {
+      const raw = await fs.readFile(SESSION_HISTORY_FILE, "utf-8");
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (e): e is PersistedSession =>
+            !!e && typeof e === "object" && typeof (e as PersistedSession).sessionId === "string",
+        );
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  }
+
+  private async atomicWrite(file: string, content: string): Promise<void> {
+    const tmp = `${file}.tmp`;
+    await fs.writeFile(tmp, content);
+    await fs.rename(tmp, file);
   }
 
   private async saveLastSession(): Promise<void> {
@@ -54,9 +85,30 @@ export class SessionManager {
         cwd: s?.cwd || "",
         title: s?.title,
       };
-      await fs.writeFile(LAST_SESSION_FILE, JSON.stringify(data, null, 2));
+      await this.atomicWrite(LAST_SESSION_FILE, JSON.stringify(data, null, 2));
     } catch (err) {
       logger.warn("[Session] Failed to persist session:", err);
+    }
+  }
+
+  private async recordSessionHistory(id: string): Promise<void> {
+    try {
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      let history: PersistedSession[] = [];
+      try {
+        const raw = await fs.readFile(SESSION_HISTORY_FILE, "utf-8");
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) history = parsed as PersistedSession[];
+      } catch {
+        // Fresh history
+      }
+      const s = this.sessions.get(id);
+      history = history.filter((h) => h?.sessionId !== id);
+      history.unshift({ sessionId: id, cwd: s?.cwd || "", title: s?.title });
+      if (history.length > SESSION_HISTORY_MAX) history = history.slice(0, SESSION_HISTORY_MAX);
+      await this.atomicWrite(SESSION_HISTORY_FILE, JSON.stringify(history, null, 2));
+    } catch (err) {
+      logger.warn("[Session] Failed to record session history:", err);
     }
   }
 
@@ -66,7 +118,10 @@ export class SessionManager {
 
   set currentSessionId(id: string | null) {
     this.currentId = id;
-    if (id) this.saveLastSession();
+    if (id) {
+      void this.saveLastSession();
+      void this.recordSessionHistory(id);
+    }
   }
 
   get current(): SessionState | undefined {
@@ -91,6 +146,7 @@ export class SessionManager {
     }
     if (this.currentId === sessionId) {
       await this.saveLastSession();
+      await this.recordSessionHistory(sessionId);
     }
     logger.info(`[Session] loaded ${sessionId.slice(0, 8)}...`);
     return sessionId;
@@ -108,6 +164,7 @@ export class SessionManager {
     });
     this.currentId = resp.sessionId;
     await this.saveLastSession();
+    await this.recordSessionHistory(resp.sessionId);
     logger.info(`[Session] created ${resp.sessionId}`);
     return resp.sessionId;
   }

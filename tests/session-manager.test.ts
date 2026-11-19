@@ -8,8 +8,19 @@ vi.mock("../src/config.js", () => ({
   config: { vibe: { projectDir: "/default/project" } },
 }));
 
+// Keep persistence in-memory: tests must never write the real data/ directory.
+vi.mock("node:fs", () => ({
+  promises: {
+    mkdir: vi.fn().mockResolvedValue(undefined),
+    readFile: vi.fn().mockRejectedValue(Object.assign(new Error("not found"), { code: "ENOENT" })),
+    writeFile: vi.fn().mockResolvedValue(undefined),
+    rename: vi.fn().mockResolvedValue(undefined),
+  },
+}));
+
 import { SessionManager, type SessionState } from "../src/acp/session.js";
 import type { AcpClient } from "../src/acp/client.js";
+import { promises as fs } from "node:fs";
 
 function createMockClient() {
   return {
@@ -327,6 +338,91 @@ describe("SessionManager", () => {
       sm.currentSessionId = "ses-1";
       expect(sm.current).toBeDefined();
       expect(sm.current!.id).toBe("ses-1");
+    });
+  });
+
+  describe("session persistence", () => {
+    const noent = (): NodeJS.ErrnoException =>
+      Object.assign(new Error("not found"), { code: "ENOENT" });
+    const mockMkdir = fs.mkdir as unknown as ReturnType<typeof vi.fn>;
+    const mockReadFile = fs.readFile as unknown as ReturnType<typeof vi.fn>;
+    const mockWriteFile = fs.writeFile as unknown as ReturnType<typeof vi.fn>;
+    const mockRename = fs.rename as unknown as ReturnType<typeof vi.fn>;
+
+    // Play back the last captured write so sequential reads see earlier writes,
+    // as the real filesystem would.
+    beforeEach(() => {
+      mockMkdir.mockResolvedValue(undefined);
+      mockWriteFile.mockResolvedValue(undefined);
+      mockRename.mockResolvedValue(undefined);
+      mockReadFile.mockReset();
+      mockReadFile.mockImplementation(async (p: string) => {
+        if (String(p).endsWith("session-history.json")) {
+          const writes = historyWrites();
+          const last = writes[writes.length - 1];
+          if (last) return last[1] as string;
+        }
+        throw noent();
+      });
+    });
+
+    function historyWrites(): string[][] {
+      const calls = (fs.writeFile as unknown as ReturnType<typeof vi.fn>).mock.calls as string[][];
+      return calls.filter((c) => String(c[0]).includes("session-history"));
+    }
+
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    async function createTestSession(sessionId: string, cwd: string): Promise<void> {
+      client.newSession.mockResolvedValue({ ...SAMPLE_NEW_SESSION_RESPONSE, sessionId });
+      await sm.createSession(cwd);
+      await flush(); // history recording is fire-and-forget from the id setter
+    }
+
+    it("should record session history newest-first across creations", async () => {
+      await createTestSession("ses-A", "/project-a");
+      await createTestSession("ses-B", "/project-b");
+
+      const writes = historyWrites();
+      expect(writes.length).toBe(2);
+      const last = JSON.parse(writes[writes.length - 1][1] as string);
+      expect(last[0]).toMatchObject({ sessionId: "ses-B", cwd: "/project-b" });
+      expect(last.some((e: { sessionId?: string }) => e.sessionId === "ses-A")).toBe(true);
+    });
+
+    it("should write last-session.json atomically (tmp + rename)", async () => {
+      const mockRenameLocal = fs.rename as unknown as ReturnType<typeof vi.fn>;
+      await createTestSession("ses-A", "/project-a");
+
+      expect(mockWriteFile).toHaveBeenCalledWith(
+        expect.stringContaining("last-session.json.tmp"),
+        expect.any(String),
+      );
+      expect(mockRenameLocal).toHaveBeenCalledWith(
+        expect.stringContaining("last-session.json.tmp"),
+        expect.stringContaining("last-session.json"),
+      );
+    });
+
+    it("loadSessionHistory should return [] on unreadable file", async () => {
+      mockReadFile.mockReset();
+      mockReadFile.mockRejectedValue(new Error("corrupt"));
+      expect(await sm.loadSessionHistory()).toEqual([]);
+    });
+
+    it("loadSessionHistory should filter invalid entries", async () => {
+      mockReadFile.mockReset();
+      mockReadFile.mockResolvedValue(
+        JSON.stringify([{ sessionId: "ses-A" }, { nope: true }, "junk"]),
+      );
+      const history = await sm.loadSessionHistory();
+      expect(history).toEqual([{ sessionId: "ses-A" }]);
+    });
+
+    it("loadLastSession should return null and not crash on unreadable file", async () => {
+      mockReadFile.mockReset();
+      mockReadFile.mockRejectedValue(new Error("EACCES denied"));
+      expect(await sm.loadLastSession()).toBeNull();
     });
   });
 });

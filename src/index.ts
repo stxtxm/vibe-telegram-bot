@@ -3,7 +3,7 @@ import { Bot } from "grammy";
 import { config } from "./config.js";
 import { setLogLevel, logger } from "./utils/logger.js";
 import { AcpClient } from "./acp/client.js";
-import { SessionManager } from "./acp/session.js";
+import { SessionManager, type PersistedSession } from "./acp/session.js";
 import { TodoManager } from "./todo.js";
 import { createBot, botRuntime } from "./bot/index.js";
 import { startAutoUpdate } from "./update.js";
@@ -179,31 +179,44 @@ async function main(): Promise<void> {
     // Continue anyway — prompts will fail with bad key but bot is up for other commands
   }
 
-  // Restore last active session from persisted file
-  const saved = await sessionManager.loadLastSession();
+  // Restore the previously active session: saved file first, then session
+  // history (dedup), then the most recent remote sessions, then fresh.
+  const [saved, history] = await Promise.all([
+    sessionManager.loadLastSession(),
+    sessionManager.loadSessionHistory(),
+  ]);
+  const candidates: PersistedSession[] = [];
+  if (saved?.sessionId && saved.sessionId.length > 5) candidates.push(saved);
+  for (const h of history) {
+    if (h.sessionId && candidates.every((c) => c.sessionId !== h.sessionId)) {
+      candidates.push({ sessionId: h.sessionId, cwd: h.cwd || config.vibe.projectDir, title: h.title });
+    }
+  }
   let sessionOk = false;
-  if (saved?.sessionId && saved.sessionId.length > 5) {
+  for (const cand of candidates.slice(0, 6)) {
     try {
-      await sessionManager.loadSession(saved.sessionId, saved.cwd);
-      logger.info(`[Session] Restored saved session ${saved.sessionId.slice(0, 8)}...`);
+      await sessionManager.loadSession(cand.sessionId, cand.cwd || config.vibe.projectDir);
+      logger.info(`[Session] Restored session ${cand.sessionId.slice(0, 8)}... (active before restart)`);
       sessionOk = true;
-    } catch {
-      logger.warn(`[Session] Saved session ${saved.sessionId.slice(0, 8)}... not found on server, creating new`);
+      break;
+    } catch (err) {
+      logger.warn(
+        `[Session] Restore of ${cand.sessionId.slice(0, 8)}... failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
   if (!sessionOk) {
-    // Try to restore the most recent remote session
+    // Fall back to the most recent remote sessions (up to 4)
     try {
       const { sessions } = await sessionManager.listSessions();
-      const last = sessions[sessions.length - 1];
-      if (last) {
-        const dir = last.cwd || config.vibe.projectDir;
+      for (const remote of sessions.slice(-4).reverse()) {
         try {
-          await sessionManager.loadSession(last.sessionId, dir);
-          logger.info(`[Session] Restored most recent remote session ${last.sessionId.slice(0, 8)}... at ${dir}`);
+          await sessionManager.loadSession(remote.sessionId, remote.cwd || config.vibe.projectDir);
+          logger.info(`[Session] Restored most recent remote session ${remote.sessionId.slice(0, 8)}...`);
           sessionOk = true;
+          break;
         } catch {
-          logger.warn(`[Session] Remote session ${last.sessionId.slice(0, 8)}... not loadable, creating new`);
+          logger.warn(`[Session] Remote session ${remote.sessionId.slice(0, 8)}... not loadable`);
         }
       }
     } catch {
