@@ -319,6 +319,17 @@ This project shares the server with other Telegram bots:
 
 6. **Changing the API key should be done from the bot (not by killing processes).** Use `/setkey <key>` in the vibe bot's Telegram chat. This only restarts the ACP client — the bot process stays alive and co-bots are unaffected. If you must restart the whole process, use `./restart.sh`.
 
+### Auto-Update
+
+The bot updates itself from `origin/master` on a schedule (default every 10 min, first check ~2 min after boot). Cycle: `git fetch` → if behind and the tree is clean and no prompt is running: `git pull --ff-only` → `npm install` (if lockfile changed) → `npm run build` → `./restart.sh` (production only). A dirty working tree blocks updates — commit or stash your work before walking away. Opt out with `AUTO_UPDATE=0` in `.env`.
+
+To keep the bot truly stopped (it will not update while stopped, since the updater lives inside the process):
+
+```bash
+sudo systemctl stop vibe-telegram-bot.service      # unit has Restart=always, freezing stop alone is not enough
+sudo systemctl disable vibe-telegram-bot.service   # and prevent boot-time autostart
+```
+
 ### Debugging Tips
 
 1. **Enable debug logging**:
@@ -390,7 +401,7 @@ rm -rf dist node_modules
 
 ---
 
-**Last Updated**: 2026-11-10
+**Last Updated**: 2026-11-19
 
 ### Session Summary (2026-07-08)
 

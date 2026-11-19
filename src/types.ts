@@ -9,4 +9,9 @@ export interface Config {
   server: {
     logLevel: string;
   };
+  autoUpdate: {
+    enabled: boolean;
+    intervalMinutes: number;
+    branch: string;
+  };
 }

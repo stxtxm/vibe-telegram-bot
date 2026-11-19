@@ -33,7 +33,7 @@ vi.mock("grammy", () => {
   };
 });
 
-import { KeyboardManager } from "../src/bot/keyboard.js";
+import { KeyboardManager, mapReplyKeyboardText, REPLY_KEYBOARD_LABELS } from "../src/bot/keyboard.js";
 import { Keyboard } from "grammy";
 import type { Bot, Context } from "grammy";
 
@@ -179,5 +179,20 @@ describe("KeyboardManager", () => {
     const km = makeKm();
     const kb = km.buildKeyboard();
     expect(kb).toBeDefined();
+  });
+});
+
+describe("mapReplyKeyboardText", () => {
+  it("maps every reply keyboard label to its action", () => {
+    expect(mapReplyKeyboardText(REPLY_KEYBOARD_LABELS.model)).toBe("model");
+    expect(mapReplyKeyboardText(REPLY_KEYBOARD_LABELS.mode)).toBe("mode");
+    expect(mapReplyKeyboardText(REPLY_KEYBOARD_LABELS.thinking)).toBe("thinking");
+    expect(mapReplyKeyboardText(REPLY_KEYBOARD_LABELS.files)).toBe("files");
+  });
+
+  it("is trim-tolerant and rejects non-button text", () => {
+    expect(mapReplyKeyboardText(` ${REPLY_KEYBOARD_LABELS.model} `)).toBe("model");
+    expect(mapReplyKeyboardText("Modèles")).toBeNull();
+    expect(mapReplyKeyboardText("normal prompt to vibe")).toBeNull();
   });
 });

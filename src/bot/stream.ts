@@ -71,7 +71,7 @@ export class ResponseStreamer {
       usage: null,
       isActive: true,
     };
-    const abortKb = new InlineKeyboard().text("Abort", `abort:${generation}`);
+    const abortKb = new InlineKeyboard().text("⏹️ Stop", `abort:${generation}`);
     const extra: Record<string, unknown> = { reply_markup: abortKb };
     if (replyToMessageId) {
       extra.reply_to_message_id = replyToMessageId;
@@ -81,7 +81,7 @@ export class ResponseStreamer {
 
   private async sendProgressMessage(extra: Record<string, unknown>): Promise<number> {
     try {
-      const msg = await this.bot.api.sendMessage(this.chatId, "⏳...", extra as never);
+      const msg = await this.bot.api.sendMessage(this.chatId, "⏳ En cours…", extra as never);
       if (this.state) this.state.progressMessageId = msg.message_id;
       return msg.message_id;
     } catch (err) {
@@ -226,7 +226,7 @@ export class ResponseStreamer {
         const ctxWarn = this.contextChars > 40_000
           ? ` [${(this.contextChars / 1000).toFixed(0)}K]`
           : "";
-        this.bot.api.editMessageText(s.chatId, s.progressMessageId, `💭...${ctxWarn}`, {
+        this.bot.api.editMessageText(s.chatId, s.progressMessageId, `💭 Réflexion…${ctxWarn}`, {
           reply_markup: new InlineKeyboard().text("Abort", `abort:${s.generation}`),
         }).catch(() => {});
       }
@@ -291,7 +291,7 @@ export class ResponseStreamer {
         }
       } else if (this.state.progressMessageId) {
         try {
-          await this.bot.api.editMessageText(this.chatId, this.state.progressMessageId, "✅ Done");
+          await this.bot.api.editMessageText(this.chatId, this.state.progressMessageId, "✅ Terminé");
         } catch { /* ignore */ }
       }
 
@@ -312,7 +312,8 @@ export class ResponseStreamer {
 
     const stats: string[] = [];
     if (s.usage) {
-      stats.push(`🤖 ${s.usage.inputTokens}→${s.usage.outputTokens}`);
+      const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
+      stats.push(`📊 ${fmt(s.usage.inputTokens)}→${fmt(s.usage.outputTokens)} tok`);
       if (s.usage.cost > 0) {
         stats.push(`💰 $${s.usage.cost.toFixed(4)}`);
       }

@@ -67,7 +67,7 @@ describe("ResponseStreamer", () => {
     expect(msgId).toBe(100);
     expect(bot.api.sendMessage).toHaveBeenCalledWith(
       chatId,
-      "⏳...",
+      "⏳ En cours…",
       expect.objectContaining({ reply_markup: expect.anything() }),
     );
     expect(streamer.isActive).toBe(true);
@@ -78,7 +78,7 @@ describe("ResponseStreamer", () => {
     await streamer.start(1, 42);
     expect(bot.api.sendMessage).toHaveBeenCalledWith(
       chatId,
-      "⏳...",
+      "⏳ En cours…",
       expect.objectContaining({ reply_to_message_id: 42 }),
     );
   });
@@ -124,7 +124,7 @@ describe("ResponseStreamer", () => {
     streamer.appendThinking("thinking...");
     await vi.advanceTimersByTimeAsync(600);
     expect(bot.api.editMessageText).toHaveBeenCalledWith(
-      chatId, 100, "💭...", expect.anything(),
+      chatId, 100, "💭 Réflexion…", expect.anything(),
     );
   });
 
@@ -267,10 +267,10 @@ describe("ResponseStreamer", () => {
     expect(chunk1 + chunk2).toBe(longText);
   });
 
-  it("should edit progress to ✅ Done on finalize", async () => {
+  it("should edit progress to ✅ Terminé on finalize", async () => {
     await streamer.start(1);
     await streamer.finalize("", "5s");
-    expect(bot.api.editMessageText).toHaveBeenCalledWith(chatId, 100, "✅ Done");
+    expect(bot.api.editMessageText).toHaveBeenCalledWith(chatId, 100, "✅ Terminé");
   });
 
   it("should edit progress to ⏹️ on abort", async () => {

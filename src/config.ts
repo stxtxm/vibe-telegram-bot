@@ -22,4 +22,9 @@ export const config: Config = {
   server: {
     logLevel: getEnvVar("LOG_LEVEL", false) || "info",
   },
+  autoUpdate: {
+    enabled: process.env.AUTO_UPDATE !== "0",
+    intervalMinutes: parseInt(getEnvVar("AUTO_UPDATE_MINUTES", false) || "", 10) || 10,
+    branch: getEnvVar("AUTO_UPDATE_BRANCH", false) || "master",
+  },
 };

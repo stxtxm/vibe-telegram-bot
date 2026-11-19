@@ -132,6 +132,7 @@ vi.mock("../src/bot/keyboard.js", () => ({
   KeyboardManager: vi.fn().mockImplementation(function () {
     return h.keyboard;
   }),
+  mapReplyKeyboardText: () => null,
 }));
 
 import { createBot } from "../src/bot/index.js";

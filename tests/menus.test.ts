@@ -96,39 +96,43 @@ describe("Menu parsers", () => {
 });
 
 describe("buildModelMenu", () => {
-  it("should include all models with current marked", () => {
+  it("should show active model in header, current first, 2-col grid, French cancel", () => {
     const menu = buildModelMenu(SAMPLE_MODELS, "codestral-latest");
-    expect(menu.text).toBe("🤖 **Select model:**");
-    // Keyboard should have 2 model buttons + 1 cancel
+    expect(menu.text).toBe(
+      "🤖 **Modèle actif :** `codestral-latest`\n\n_Choisis un modèle :_",
+    );
     expect(menu.keyboard).toBeDefined();
   });
 
   it("should work with empty list", () => {
     const menu = buildModelMenu([], "none");
-    expect(menu.text).toBeDefined();
+    expect(menu.text).toContain("`none`");
     expect(menu.keyboard).toBeDefined();
   });
 });
 
 describe("buildModeMenu", () => {
-  it("should include all modes with current marked", () => {
+  it("should show active mode in header with French title", () => {
     const menu = buildModeMenu(SAMPLE_MODES, "architect");
-    expect(menu.text).toBe("🎯 **Select mode:**");
+    expect(menu.text).toBe(
+      "⚙️ **Mode actif :** `architect`\n\n_Choisis un mode :_",
+    );
     expect(menu.keyboard).toBeDefined();
   });
 });
 
 describe("buildThinkingMenu", () => {
-  it("should include all thinking levels", () => {
+  it("should show active level in header with French title", () => {
     const menu = buildThinkingMenu("off");
-    expect(menu.text).toBe("💭 **Thinking budget:**");
+    expect(menu.text).toBe(
+      "💭 **Thinking actif :** `off`\n\n_Choisis un niveau :_",
+    );
     expect(menu.keyboard).toBeDefined();
   });
 
   it("should mark current level", () => {
-    // Testing through keyboard is hard, just check it renders
     const menu = buildThinkingMenu("high");
-    expect(menu.text).toBeDefined();
+    expect(menu.text).toContain("`high`");
   });
 });
 

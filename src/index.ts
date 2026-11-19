@@ -5,7 +5,8 @@ import { setLogLevel, logger } from "./utils/logger.js";
 import { AcpClient } from "./acp/client.js";
 import { SessionManager } from "./acp/session.js";
 import { TodoManager } from "./todo.js";
-import { createBot } from "./bot/index.js";
+import { createBot, botRuntime } from "./bot/index.js";
+import { startAutoUpdate } from "./update.js";
 import {
   loadApiKey,
   validateApiKey,
@@ -221,6 +222,10 @@ async function main(): Promise<void> {
   sessionManager.syncRemoteSessions().catch(() => {});
 
   const bot = await createBot(acpClient, sessionManager, todoManager);
+
+  // Scheduled source updates (git pull + build + safe restart), skipped
+  // while a prompt runs and after a shutdown signal.
+  startAutoUpdate({ isBusy: () => botRuntime.busy, shouldStop: () => shuttingDown });
 
   const shutdown = (signal: string) => {
     logger.info(`Received ${signal}, shutting down...`);

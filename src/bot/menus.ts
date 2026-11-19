@@ -62,16 +62,25 @@ export function buildQuestionMenu(qid: string, questionText: string, options: st
 }
 
 // === MODEL MENU ===
+// Current model is shown first in the list and pinned in the header.
 
 export function buildModelMenu(models: ACPModel[], currentId: string): { text: string; keyboard: InlineKeyboard } {
   const kb = new InlineKeyboard();
-  for (const m of models) {
-    const label = m.modelId === currentId ? `✅ ${m.name}` : m.name;
-    kb.text(label, `model:${m.modelId}`).row();
+  if (models.length === 0) {
+    kb.text("(aucun modèle disponible)", "cancel").row();
+  } else {
+    const ordered = [...models].sort((a, b) => (a.modelId === currentId ? -1 : b.modelId === currentId ? 1 : 0));
+    for (let i = 0; i < ordered.length; i += 2) {
+      const a = ordered[i];
+      const b = ordered[i + 1];
+      kb.text(a.modelId === currentId ? `✅ ${a.name}` : a.name, `model:${a.modelId}`);
+      if (b) kb.text(b.modelId === currentId ? `✅ ${b.name}` : b.name, `model:${b.modelId}`);
+      kb.row();
+    }
   }
-  kb.text("❌ Cancel", "cancel");
+  kb.text("❌ Annuler", "cancel");
   return {
-    text: "🤖 **Select model:**",
+    text: `🤖 **Modèle actif :** \`${currentId}\`\n\n_Choisis un modèle :_`,
     keyboard: kb,
   };
 }
@@ -80,13 +89,21 @@ export function buildModelMenu(models: ACPModel[], currentId: string): { text: s
 
 export function buildModeMenu(modes: ACPMode[], currentId: string): { text: string; keyboard: InlineKeyboard } {
   const kb = new InlineKeyboard();
-  for (const m of modes) {
-    const label = m.id === currentId ? `✅ ${m.name}` : m.name;
-    kb.text(label, `mode:${m.id}`).row();
+  if (modes.length === 0) {
+    kb.text("(aucun mode disponible)", "cancel").row();
+  } else {
+    const ordered = [...modes].sort((a, b) => (a.id === currentId ? -1 : b.id === currentId ? 1 : 0));
+    for (let i = 0; i < ordered.length; i += 2) {
+      const a = ordered[i];
+      const b = ordered[i + 1];
+      kb.text(a.id === currentId ? `✅ ${a.name}` : a.name, `mode:${a.id}`);
+      if (b) kb.text(b.id === currentId ? `✅ ${b.name}` : b.name, `mode:${b.id}`);
+      kb.row();
+    }
   }
-  kb.text("❌ Cancel", "cancel");
+  kb.text("❌ Annuler", "cancel");
   return {
-    text: "🎯 **Select mode:**",
+    text: `⚙️ **Mode actif :** \`${currentId}\`\n\n_Choisis un mode :_`,
     keyboard: kb,
   };
 }
@@ -95,15 +112,23 @@ export function buildModeMenu(modes: ACPMode[], currentId: string): { text: stri
 
 const THINKING_LEVELS = ["off", "low", "medium", "high", "max"];
 
+const THINKING_LABELS: Record<string, string> = {
+  off: "off — sans réflexion",
+  low: "low — légère",
+  medium: "medium — moyenne",
+  high: "high — profonde",
+  max: "max — maximale",
+};
+
 export function buildThinkingMenu(currentValue: string): { text: string; keyboard: InlineKeyboard } {
   const kb = new InlineKeyboard();
   for (const level of THINKING_LEVELS) {
-    const label = level === currentValue ? `✅ ${level}` : level;
-    kb.text(label, `think:${level}`).row();
+    const label = THINKING_LABELS[level] || level;
+    kb.text(level === currentValue ? `✅ ${label}` : label, `think:${level}`).row();
   }
-  kb.text("❌ Cancel", "cancel");
+  kb.text("❌ Annuler", "cancel");
   return {
-    text: "💭 **Thinking budget:**",
+    text: `💭 **Thinking actif :** \`${currentValue}\`\n\n_Choisis un niveau :_`,
     keyboard: kb,
   };
 }

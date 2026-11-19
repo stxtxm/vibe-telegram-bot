@@ -39,8 +39,13 @@ import {
   parseModelData, parseModeData, parseThinkingData, parseSessionSelect, parseSessionPage, parseQuestionData,
   QUESTION_CUSTOM, QUESTION_SKIP,
 } from "./menus.js";
-import { KeyboardManager } from "./keyboard.js";
+import { KeyboardManager, mapReplyKeyboardText } from "./keyboard.js";
 import { ResponseStreamer } from "./stream.js";
+
+/** Live prompt-activity flag, read by the auto-updater before restarting the
+ *  process (never restart mid-prompt). Safe module-scoped: the PID lock file
+ *  guarantees a single instance. */
+export const botRuntime = { busy: false };
 import {
   parseFileAction,
   buildFileMenu,
@@ -90,6 +95,9 @@ async function restartAcp(acpClient: AcpClient, sessionManager: SessionManager):
 export async function createBot(acpClient: AcpClient, sessionManager: SessionManager, todoManager?: TodoManager): Promise<Bot<Context>> {
   const bot = new Bot(config.telegram.token);
 
+  // Single instance is enforced by the PID lock file, so module-scoped state
+  // is safe: the auto-updater reads it before restarting the process
+  // (it must not restart mid-prompt).
   let busy = false;
   // Prompts received while busy wait here instead of cancelling the running one
   const promptQueue = new PromptQueue();
@@ -152,6 +160,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   async function startPrompt(job: QueuedPrompt, sid: string): Promise<void> {
     const generation = ++promptGeneration;
     busy = true;
+    botRuntime.busy = true;
     lastPromptText = job.text;
     lastPromptUpload = job.upload ?? null;
     progressText = "";
@@ -203,6 +212,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       acpClient.cancelPrompt(sid);
       responseStreamer.abort();
       busy = false;
+      botRuntime.busy = false;
       progressChatId = null;
       progressMessageId = null;
       progressText = "";
@@ -227,7 +237,6 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     const mode = session.modes?.currentModeId || "?";
     const cwd = session.cwd || "?";
     const title = session.title || sid.slice(0, 8);
-    const busyIcon = busy ? "🔴" : "🟢";
     const thinking = session.configOptions?.find((o) => o.id === "thinking")?.currentValue || "?";
     const usage = responseStreamer.usage;
 
@@ -271,7 +280,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       lines.push(info);
     }
 
-    lines.push(`${busyIcon} ${busy ? "🔴 Busy…" : "🟢 Prêt"}`);
+    lines.push(`${busy ? "🔴 En cours…" : "🟢 Prêt"}`);
 
     const text = lines.join("\n");
 
@@ -311,25 +320,25 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
 
   // === COMMANDS ===
   bot.api.setMyCommands([
-    { command: "start", description: "Create a Vibe session" },
-    { command: "model", description: "Switch AI model" },
-    { command: "mode", description: "Switch agent mode" },
-    { command: "thinking", description: "Set thinking budget" },
-    { command: "sessions", description: "List and switch sessions" },
-    { command: "files", description: "Browse files in current directory" },
-    { command: "cd", description: "Change working directory" },
-    { command: "pwd", description: "Show current working directory" },
-    { command: "close", description: "Close current session" },
-    { command: "abort", description: "Abort the current prompt" },
-    { command: "retry", description: "Retry the last prompt" },
-    { command: "rename", description: "Rename session" },
-    { command: "status", description: "Show session info" },
-    { command: "compact", description: "Compress conversation context" },
-    { command: "todo", description: "Manage todo list" },
-    { command: "help", description: "Show help" },
-    { command: "reauth", description: "Reconnect Mistral API key" },
-    { command: "setkey", description: "Set Mistral API key manually" },
-    { command: "plan", description: "Switch to plan mode" },
+    { command: "start", description: "Créer une session Vibe" },
+    { command: "model", description: "Changer de modèle IA" },
+    { command: "mode", description: "Changer de mode d'agent" },
+    { command: "thinking", description: "Budget de réflexion" },
+    { command: "sessions", description: "Lister / changer de session" },
+    { command: "files", description: "Naviguer dans les fichiers" },
+    { command: "cd", description: "Changer de dossier de travail" },
+    { command: "pwd", description: "Dossier de travail actuel" },
+    { command: "close", description: "Fermer la session en cours" },
+    { command: "abort", description: "Annuler le prompt en cours" },
+    { command: "retry", description: "Relancer le dernier prompt" },
+    { command: "rename", description: "Renommer la session" },
+    { command: "status", description: "Infos sur la session" },
+    { command: "compact", description: "Compresser le contexte" },
+    { command: "todo", description: "Gérer la liste de tâches" },
+    { command: "help", description: "Afficher l'aide" },
+    { command: "reauth", description: "Reconnecter la clé Mistral" },
+    { command: "setkey", description: "Définir la clé Mistral" },
+    { command: "plan", description: "Passer en mode plan" },
   ]);
 
   bot.command("start", wrap(startHandler(sessionManager)));
@@ -384,6 +393,19 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   bot.on("message:text", async (ctx) => {
     const text = ctx.message.text;
     if (text.startsWith("/")) return;
+
+    // Persistent reply keyboard buttons open their menus — they must never
+    // be forwarded to Vibe as prompts (mapReplyKeyboardText: trim-tolerant match).
+    const kbAction = mapReplyKeyboardText(text);
+    if (kbAction) {
+      logger.info(`[Keyboard] button "${text}" -> menu ${kbAction}`);
+      switch (kbAction) {
+        case "model": await modelHandler(sessionManager)(ctx); return;
+        case "mode": await modeHandler(sessionManager)(ctx); return;
+        case "thinking": await thinkingHandler(sessionManager)(ctx); return;
+        case "files": await filesHandler(sessionManager)(ctx); return;
+      }
+    }
 
     // If message looks like a Mistral API key (32 chars, opportunistic), save and restart
     if (/^[A-Za-z0-9_-]{32}$/.test(text.trim())) {
@@ -762,6 +784,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       stopTyping?.();
       if (!recovered && generation >= promptGeneration) {
         busy = false;
+        botRuntime.busy = false;
         progressChatId = null;
         progressMessageId = null;
         keyboardManager.flushKeyboard();
@@ -840,7 +863,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       const modelId = parseModelData(data);
       try {
         await sessionManager.setModel(sid, modelId);
-        await ctx.editMessageText(`✅ Model: \`${modelId}\``, { parse_mode: "Markdown" });
+        await ctx.editMessageText(`✅ **Modèle actif :** \`${escapeMarkdown(modelId)}\``, { parse_mode: "Markdown" });
         keyboardManager.updateModel(modelId);
         keyboardManager.refreshKeyboard();
         updatePinnedMessage();
@@ -856,7 +879,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       const modeId = parseModeData(data);
       try {
         await sessionManager.setMode(sid, modeId);
-        await ctx.editMessageText(`✅ Mode: \`${modeId}\``, { parse_mode: "Markdown" });
+        await ctx.editMessageText(`✅ **Mode actif :** \`${escapeMarkdown(modeId)}\``, { parse_mode: "Markdown" });
         keyboardManager.updateMode(modeId);
         keyboardManager.refreshKeyboard();
         updatePinnedMessage();
@@ -872,7 +895,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       const level = parseThinkingData(data);
       try {
         await sessionManager.setConfigOption(sid, "thinking", level);
-        await ctx.editMessageText(`💭 Thinking: \`${level}\``, { parse_mode: "Markdown" });
+        await ctx.editMessageText(`💭 **Thinking actif :** \`${level}\``, { parse_mode: "Markdown" });
         updatePinnedMessage();
       } catch (err) {
         await ctx.editMessageText(`❌ ${err}`).catch(() => {});
@@ -1476,32 +1499,33 @@ function setkeyHandler(acpClient: AcpClient, sessionManager: SessionManager) {
 const helpHandler = async (ctx: Context) => {
   await ctx.reply(
     "🤖 **Vibe Bot**\n\n" +
-    "**Session Management**\n" +
-    "/start - Create a Vibe session\n" +
-    "/sessions - List/switch sessions\n" +
-    "/close - Close current session\n" +
-    "/rename <title> - Rename session\n" +
-    "/status - Show session info\n" +
-    "/abort - Cancel current prompt and clear the queue\n" +
-    "/retry - Retry the last prompt\n\n" +
-    "**AI Configuration**\n" +
-    "/model - Switch AI model\n" +
-    "/mode - Switch agent mode\n" +
-    "/thinking - Set thinking budget\n\n" +
-    "**File Navigation**\n" +
-    "/files - Browse files in current directory\n" +
-    "/cd <path> - Change working directory\n" +
-    "/pwd - Show current working directory\n\n" +
-    "**Todo**\n" +
-    "/todo - Show todo list\n" +
-    "/todo add <text> - Add a todo\n" +
-    "/todo done <id> - Toggle todo done\n" +
-    "/todo rm <id> - Remove a todo\n" +
-    "/todo clear - Clear done todos\n\n" +
-    "**Account**\n" +
-    "/reauth - Reconnect Mistral API (if key expired)\n" +
-    "/setkey <key> - Set Mistral API key manually\n\n" +
-    "Type any message to send a prompt to Vibe.",
+    "**Sessions**\n" +
+    "/start - Créer une session Vibe\n" +
+    "/sessions - Lister / changer de session\n" +
+    "/close - Fermer la session en cours\n" +
+    "/rename <titre> - Renommer la session\n" +
+    "/status - Infos sur la session\n" +
+    "/abort - Annuler le prompt en cours (et la file)\n" +
+    "/retry - Relancer le dernier prompt\n\n" +
+    "**Configuration IA**\n" +
+    "/model - Changer de modèle IA\n" +
+    "/mode - Changer de mode d'agent\n" +
+    "/thinking - Budget de réflexion\n\n" +
+    "**Fichiers**\n" +
+    "/files - Naviguer dans les fichiers\n" +
+    "/cd <chemin> - Changer de dossier de travail\n" +
+    "/pwd - Dossier de travail actuel\n\n" +
+    "**Tâches**\n" +
+    "/todo - Liste des tâches\n" +
+    "/todo add <texte> - Ajouter une tâche\n" +
+    "/todo done <id> - Marquer faite / non faite\n" +
+    "/todo rm <id> - Supprimer une tâche\n" +
+    "/todo clear - Effacer les tâches terminées\n\n" +
+    "**Compte**\n" +
+    "/reauth - Reconnecter la clé Mistral (OAuth)\n" +
+    "/setkey <clé> - Définir la clé Mistral\n\n" +
+    "*Astuce : les boutons 🎯 Modèle / ⚙️ Mode / 💭 Thinking / 📁 Fichiers du clavier " +
+    "ouvrent directement les menus — écris n'importe quel autre message pour parler à Vibe.*",
     { parse_mode: "Markdown" },
   );
 };
