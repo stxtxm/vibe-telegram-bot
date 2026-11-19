@@ -117,13 +117,13 @@ export async function buildFileMenu(
     const navButtons: { text: string; callback: string }[] = [];
     if (page > 0) {
       navButtons.push({
-        text: '⬅️ Prev',
+        text: '⬅️ Précédente',
         callback: `f:g:${page - 1}:${storePath(currentPath)}`
       });
     }
     if (start + ITEMS_PER_PAGE < items.length) {
       navButtons.push({
-        text: 'Next ➡️',
+        text: 'Suivante ➡️',
         callback: `f:g:${page + 1}:${storePath(currentPath)}`
       });
     }
@@ -139,13 +139,13 @@ export async function buildFileMenu(
 
   // Session directory actions
   if (sessionId) {
-    kb.text('🆕 New session here', `f:c:${sessionId}:${storePath(currentPath)}`).row();
-    kb.text('🗂️ Use this dir (keep session)', `f:s:${sessionId}:${storePath(currentPath)}`).row();
+    kb.text('🆕 Nouvelle session ici', `f:c:${sessionId}:${storePath(currentPath)}`).row();
+    kb.text('🗂️ Utiliser ce dossier (session conservée)', `f:s:${sessionId}:${storePath(currentPath)}`).row();
   }
-  kb.text('❌ Close', 'f:x').row();
+  kb.text('❌ Fermer', 'f:x').row();
 
-  const header = `📂 **Files** (${start + 1}-${start + pageItems.length} of ${items.length})`;
-  const pathInfo = `Path: \`${currentPath}\``;
+  const header = `📂 **Fichiers** (${start + 1}-${start + pageItems.length} sur ${items.length})`;
+  const pathInfo = `Dossier : \`${currentPath}\``;
 
   return {
     text: `${header}\n${pathInfo}`,
@@ -156,7 +156,7 @@ export async function buildFileMenu(
 export async function getFileContent(filePath: string, maxLength: number = 3000): Promise<string> {
   const content = await fs.readFile(filePath, 'utf-8');
   if (content.length <= maxLength) return content;
-  return content.slice(0, maxLength) + '\n\n... (file truncated)';
+  return content.slice(0, maxLength) + '\n\n... (fichier tronqué)';
 }
 
 export async function changeDirectory(
@@ -165,7 +165,7 @@ export async function changeDirectory(
   newPath: string
 ): Promise<string> {
   const session = sessionManager.getSession(sessionId);
-  if (!session) throw new Error("Session not found");
+  if (!session) throw new Error("Session introuvable");
 
   let resolvedPath: string;
   if (newPath.startsWith('/')) {
@@ -176,7 +176,7 @@ export async function changeDirectory(
 
   const stats = await fs.stat(resolvedPath);
   if (!stats.isDirectory()) {
-    throw new Error(`\`${resolvedPath}\` is not a directory`);
+    throw new Error(`\`${resolvedPath}\` n'est pas un dossier`);
   }
 
   session.cwd = resolvedPath;

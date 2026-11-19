@@ -341,7 +341,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     { command: "plan", description: "Passer en mode plan" },
   ]);
 
-  bot.command("start", wrap(startHandler(sessionManager)));
+  bot.command("start", wrap(startHandler(sessionManager, keyboardManager)));
   bot.command("model", modelHandler(sessionManager));
   bot.command("mode", modeHandler(sessionManager));
   bot.command("thinking", thinkingHandler(sessionManager));
@@ -359,7 +359,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   bot.command("retry", async (ctx) => {
     if (!lastPromptText) { await ctx.reply("Aucun prompt à relancer."); return; }
     const sid = sessionManager.currentSessionId;
-    if (!sid) { await ctx.reply("No session. Use /start."); return; }
+    if (!sid) { await ctx.reply("Aucune session. Utilise /start."); return; }
     const job: QueuedPrompt = {
       text: lastPromptText,
       messageId: ctx.message?.message_id ?? 0,
@@ -377,7 +377,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   bot.command("status", statusHandler(sessionManager, () => pendingPermission, () => busy, () => promptQueue.size));
   bot.command("compact", wrap(compactHandler(acpClient, sessionManager)));
   bot.command("todo", todoHandler(todoManager));
-  bot.command("help", helpHandler);
+  bot.command("help", (ctx) => helpHandler(ctx, keyboardManager));
   bot.command("reauth", reauthHandler(acpClient, sessionManager));
   bot.command("setkey", setkeyHandler(acpClient, sessionManager));
 
@@ -447,7 +447,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     }
 
     const sid = sessionManager.currentSessionId;
-    if (!sid) { await ctx.reply("No session. Use /start."); return; }
+    if (!sid) { await ctx.reply("Aucune session. Utilise /start."); return; }
 
     // A prompt is already running: queue this message instead of killing it.
     const upload = pendingUpload;
@@ -475,7 +475,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   // === FILE UPLOAD HANDLER ===
   bot.on("message:document", async (ctx) => {
     const sid = sessionManager.currentSessionId;
-    if (!sid) { await ctx.reply("No session. Use /start."); return; }
+    if (!sid) { await ctx.reply("Aucune session. Utilise /start."); return; }
 
     const file = ctx.message.document;
     const fileName = file.file_name || `document_${Date.now()}`;
@@ -858,7 +858,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     }
 
     if (isModelSelect(data)) {
-      if (!sid) { await ctx.answerCallbackQuery({ text: "No session" }).catch(() => {}); return; }
+      if (!sid) { await ctx.answerCallbackQuery({ text: "Aucune session" }).catch(() => {}); return; }
       await ctx.answerCallbackQuery().catch(() => {});
       const modelId = parseModelData(data);
       try {
@@ -874,7 +874,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     }
 
     if (isModeSelect(data)) {
-      if (!sid) { await ctx.answerCallbackQuery({ text: "No session" }).catch(() => {}); return; }
+      if (!sid) { await ctx.answerCallbackQuery({ text: "Aucune session" }).catch(() => {}); return; }
       await ctx.answerCallbackQuery().catch(() => {});
       const modeId = parseModeData(data);
       try {
@@ -890,7 +890,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     }
 
     if (isThinkingSelect(data)) {
-      if (!sid) { await ctx.answerCallbackQuery({ text: "No session" }).catch(() => {}); return; }
+      if (!sid) { await ctx.answerCallbackQuery({ text: "Aucune session" }).catch(() => {}); return; }
       await ctx.answerCallbackQuery().catch(() => {});
       const level = parseThinkingData(data);
       try {
@@ -928,10 +928,10 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
           const cwd = s.cwd || config.vibe.projectDir;
           await sessionManager.loadSession(selectSid, cwd);
           const title = s.title || selectSid.slice(0, 8);
-          await ctx.editMessageText(`✅ Switched to session \`${title}\``, { parse_mode: "Markdown" });
+          await ctx.editMessageText(`✅ **Session active :** \`${title}\``, { parse_mode: "Markdown" });
           updatePinnedMessage();
         } else {
-          await ctx.editMessageText("Session not found locally. Use /start to create a new one.");
+          await ctx.editMessageText("Session introuvable en local. Utilise /start pour en créer une nouvelle.");
         }
       } catch {
         await ctx.editMessageText(`❌ Erreur : la session est introuvable sur le serveur`).catch(() => {});
@@ -943,7 +943,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     if (isFileAction(data)) {
       const action = parseFileAction(data);
       if (!action) {
-        await ctx.answerCallbackQuery({ text: "Invalid file action" }).catch(() => {});
+        await ctx.answerCallbackQuery({ text: "Action fichier invalide" }).catch(() => {});
         return;
       }
 
@@ -997,7 +997,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       return;
     }
 
-    await ctx.answerCallbackQuery({ text: "Unknown action" }).catch(() => {});
+    await ctx.answerCallbackQuery({ text: "Action inconnue" }).catch(() => {});
     logger.warn(`[Callback] Unhandled callback data="${data}"`);
   });
 
@@ -1072,7 +1072,7 @@ function filesHandler(sm: SessionManager) {
 
     const session = sm.getSession(sid);
     if (!session) {
-      await ctx.reply("Session not found. Use /start.");
+      await ctx.reply("Session introuvable. Utilise /start.");
       return;
     }
 
@@ -1104,7 +1104,7 @@ function cdHandler(sm: SessionManager) {
     if (!pathArg) {
       const session = sm.getSession(sid);
       if (!session) {
-        await ctx.reply("Session not found. Use /start.");
+        await ctx.reply("Session introuvable. Utilise /start.");
         return;
       }
       const currentPath = session.cwd || config.vibe.projectDir;
@@ -1156,12 +1156,12 @@ function pwdHandler(sm: SessionManager) {
 
     const session = sm.getSession(sid);
     if (!session) {
-      await ctx.reply("Session not found.");
+      await ctx.reply("Session introuvable.");
       return;
     }
 
     const currentPath = session.cwd || config.vibe.projectDir;
-    await ctx.reply(`📍 Current directory:\n\`${currentPath}\``, { parse_mode: "Markdown" });
+    await ctx.reply(`📍 Dossier courant :\n\`${currentPath}\``, { parse_mode: "Markdown" });
   };
 }
 
@@ -1231,10 +1231,10 @@ async function handleFileCallback(
         const content = await getFileContent(path);
         const fileName = basename(path);
         const preview = content.length > 3000
-          ? content.slice(0, 3000) + '\n\n... (file truncated)'
+          ? content.slice(0, 3000) + '\n\n... (fichier tronqué)'
           : content;
         await sendMessage(`📄 **${fileName}**\n\`\`\`\n${preview}\n\`\`\``);
-        await answerCallback(`Showing ${fileName}`);
+        await answerCallback(`Affiche ${fileName}`);
         break;
       }
 
@@ -1244,7 +1244,7 @@ async function handleFileCallback(
         break;
 
       default:
-        await answerCallback(`Unknown action: ${act}`);
+        await answerCallback(`Action inconnue : ${act}`);
     }
   } catch (err) {
     await answerCallback(`❌ ${err instanceof Error ? err.message : String(err)}`);
@@ -1253,7 +1253,7 @@ async function handleFileCallback(
 
 // === COMMAND HANDLER FACTORIES ===
 
-function startHandler(sm: SessionManager) {
+function startHandler(sm: SessionManager, km?: KeyboardManager) {
   return async (ctx: Context) => {
     try {
       const currentSession = sm.current;
@@ -1262,8 +1262,13 @@ function startHandler(sm: SessionManager) {
       const s = sm.current;
       if (!s) throw new Error("No session created");
       await ctx.reply(
-        `✅ **Session created!**\n📍 Directory: \`${s.cwd}\`\nUse /files to browse`,
-        { parse_mode: "Markdown" },
+        `✅ **Session créée !**\n📍 Dossier : \`${s.cwd}\`\nEnvoie un message pour parler à Vibe.`,
+        {
+          parse_mode: "Markdown",
+          // Re-assert the persistent reply keyboard (labels are static;
+          // this repairs a stale keyboard after restarts/Telegram quirks).
+          ...(km ? { reply_markup: km.getKeyboard() } : {}),
+        },
       );
     } catch (err) {
       await ctx.reply(`❌ ${err instanceof Error ? err.message : String(err)}`);
@@ -1274,7 +1279,7 @@ function startHandler(sm: SessionManager) {
 function modelHandler(sm: SessionManager) {
   return async (ctx: Context) => {
     const s = sm.current;
-    if (!s?.models) { await ctx.reply("No session. Use /start."); return; }
+    if (!s?.models) { await ctx.reply("Aucune session. Utilise /start."); return; }
     const menu = buildModelMenu(s.models.availableModels, s.models.currentModelId);
     await ctx.reply(menu.text, { parse_mode: "Markdown", reply_markup: menu.keyboard });
   };
@@ -1283,7 +1288,7 @@ function modelHandler(sm: SessionManager) {
 function modeHandler(sm: SessionManager) {
   return async (ctx: Context) => {
     const s = sm.current;
-    if (!s?.modes) { await ctx.reply("No session. Use /start."); return; }
+    if (!s?.modes) { await ctx.reply("Aucune session. Utilise /start."); return; }
     const menu = buildModeMenu(s.modes.availableModes, s.modes.currentModeId);
     await ctx.reply(menu.text, { parse_mode: "Markdown", reply_markup: menu.keyboard });
   };
@@ -1292,7 +1297,7 @@ function modeHandler(sm: SessionManager) {
 function thinkingHandler(sm: SessionManager) {
   return async (ctx: Context) => {
     const s = sm.current;
-    if (!s) { await ctx.reply("No session. Use /start."); return; }
+    if (!s) { await ctx.reply("Aucune session. Utilise /start."); return; }
     const current = s.configOptions?.find((o) => o.id === "thinking")?.currentValue || "off";
     const menu = buildThinkingMenu(current);
     await ctx.reply(menu.text, { parse_mode: "Markdown", reply_markup: menu.keyboard });
@@ -1302,7 +1307,7 @@ function thinkingHandler(sm: SessionManager) {
 function planHandler(sm: SessionManager) {
   return async (ctx: Context) => {
     const s = sm.current;
-    if (!s?.modes) { await ctx.reply("No session. Use /start."); return; }
+    if (!s?.modes) { await ctx.reply("Aucune session. Utilise /start."); return; }
     const planMode = s.modes.availableModes.find(m => m.id.toLowerCase().includes("plan")) || s.modes.availableModes.find(m => m.name.toLowerCase().includes("plan"));
     const targetId = planMode?.id || "plan";
     try {
@@ -1329,10 +1334,10 @@ function sessionsHandler(sm: SessionManager) {
 function closeHandler(acp: AcpClient, sm: SessionManager) {
   return async (ctx: Context) => {
     const sid = sm.currentSessionId;
-    if (!sid) { await ctx.reply("No session to close."); return; }
+    if (!sid) { await ctx.reply("Aucune session à fermer."); return; }
     try {
       await sm.closeSession(sid);
-      await ctx.reply("✅ Session closed.");
+      await ctx.reply("✅ Session fermée.");
     } catch (err) {
       await ctx.reply("❌ " + (err instanceof Error ? err.message : String(err)));
     }
@@ -1342,7 +1347,7 @@ function closeHandler(acp: AcpClient, sm: SessionManager) {
 function compactHandler(acp: AcpClient, sm: SessionManager) {
   return async (ctx: Context) => {
     const sid = sm.currentSessionId;
-    if (!sid) { await ctx.reply("No session. Use /start."); return; }
+    if (!sid) { await ctx.reply("Aucune session. Utilise /start."); return; }
     const prevTitle = sm.getSession(sid)?.title;
     await ctx.reply("🔄 **Compactage du contexte...** Envoi d'une demande de compression mémoire.", { parse_mode: "Markdown" });
     try {
@@ -1370,13 +1375,13 @@ function compactHandler(acp: AcpClient, sm: SessionManager) {
 function renameHandler(acp: AcpClient, sm: SessionManager) {
   return async (ctx: Context) => {
     const sid = sm.currentSessionId;
-    if (!sid) { await ctx.reply("No session. Use /start."); return; }
+    if (!sid) { await ctx.reply("Aucune session. Utilise /start."); return; }
     const text = ctx.message?.text?.trim();
     const title = text?.replace("/rename", "").trim();
-    if (!title) { await ctx.reply("Usage: `/rename <title>`", { parse_mode: "Markdown" }); return; }
+    if (!title) { await ctx.reply("Usage : `/rename <titre>`", { parse_mode: "Markdown" }); return; }
     try {
       await sm.setTitle(sid, title);
-      await ctx.reply(`✅ Renamed to: \`${title}\``, { parse_mode: "Markdown" });
+      await ctx.reply(`✅ Session renommée : \`${title}\``, { parse_mode: "Markdown" });
     } catch (err) {
       await ctx.reply("❌ " + (err instanceof Error ? err.message : String(err)));
     }
@@ -1391,7 +1396,7 @@ function statusHandler(
 ) {
   return async (ctx: Context) => {
     const s = sm.current;
-    if (!s) { await ctx.reply("No session. Use /start."); return; }
+    if (!s) { await ctx.reply("Aucune session. Utilise /start."); return; }
     const model = s.models?.currentModelId || "?";
     const mode = s.modes?.currentModeId || "?";
     const thinking = s.configOptions?.find((o) => o.id === "thinking")?.currentValue || "?";
@@ -1496,7 +1501,7 @@ function setkeyHandler(acpClient: AcpClient, sessionManager: SessionManager) {
   };
 }
 
-const helpHandler = async (ctx: Context) => {
+const helpHandler = async (ctx: Context, km?: KeyboardManager) => {
   await ctx.reply(
     "🤖 **Vibe Bot**\n\n" +
     "**Sessions**\n" +
@@ -1526,35 +1531,38 @@ const helpHandler = async (ctx: Context) => {
     "/setkey <clé> - Définir la clé Mistral\n\n" +
     "*Astuce : les boutons 🎯 Modèle / ⚙️ Mode / 💭 Thinking / 📁 Fichiers du clavier " +
     "ouvrent directement les menus — écris n'importe quel autre message pour parler à Vibe.*",
-    { parse_mode: "Markdown" },
+    {
+      parse_mode: "Markdown",
+      ...(km ? { reply_markup: km.getKeyboard() } : {}),
+    },
   );
 };
 
 function todoHandler(tm?: TodoManager) {
   return async (ctx: Context) => {
-    if (!tm) { await ctx.reply("Todo manager not available"); return; }
+    if (!tm) { await ctx.reply("Gestionnaire de tâches indisponible"); return; }
     const text = ctx.message?.text?.trim() || "/todo";
     const parts = text.split(/\s+/);
     const sub = parts[1];
 
     if (sub === "add") {
       const todoText = parts.slice(2).join(" ");
-      if (!todoText) { await ctx.reply("Usage: `/todo add <text>`", { parse_mode: "Markdown" }); return; }
+      if (!todoText) { await ctx.reply("Usage : `/todo add <texte>`", { parse_mode: "Markdown" }); return; }
       const item = await tm.add(todoText);
       await ctx.reply(`✅ Added #${item.id}: ${item.text}`);
     } else if (sub === "done") {
       const id = parseInt(parts[2], 10);
-      if (isNaN(id)) { await ctx.reply("Usage: `/todo done <id>`", { parse_mode: "Markdown" }); return; }
+      if (isNaN(id)) { await ctx.reply("Usage : `/todo done <id>`", { parse_mode: "Markdown" }); return; }
       const ok = await tm.toggle(id);
-      await ctx.reply(ok ? `✅ Toggled #${id}` : `❌ Todo #${id} not found`);
+      await ctx.reply(ok ? `✅ Tâche #${id} mise à jour` : `❌ Tâche #${id} introuvable`);
     } else if (sub === "rm") {
       const id = parseInt(parts[2], 10);
-      if (isNaN(id)) { await ctx.reply("Usage: `/todo rm <id>`", { parse_mode: "Markdown" }); return; }
+      if (isNaN(id)) { await ctx.reply("Usage : `/todo rm <id>`", { parse_mode: "Markdown" }); return; }
       const ok = await tm.remove(id);
-      await ctx.reply(ok ? `✅ Removed #${id}` : `❌ Todo #${id} not found`);
+      await ctx.reply(ok ? `✅ Tâche #${id} supprimée` : `❌ Tâche #${id} introuvable`);
     } else if (sub === "clear") {
       await tm.clearDone();
-      await ctx.reply("✅ Done todos cleared");
+      await ctx.reply("✅ Tâches terminées effacées");
     } else {
       await ctx.reply(tm.format(), { parse_mode: "Markdown" });
     }

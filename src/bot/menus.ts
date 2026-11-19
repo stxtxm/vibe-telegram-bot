@@ -13,21 +13,6 @@ export function isSessionPage(data: string): boolean { return data.startsWith("s
 export function isMenuCancel(data: string): boolean { return data === "cancel"; }
 export function isQuestionSelect(data: string): boolean { return data.startsWith("question:"); }
 
-// Game predicates
-export function isBudHarvest(data: string): boolean { return data === 'bud-harvest'; }
-export function isBudSell(data: string): boolean { return data === 'bud-sell' || data.startsWith('bud-sell:'); }
-export function isBudSellAll(data: string): boolean { return data === 'bud-sell-all'; }
-export function isBudUpgrade(data: string): boolean { return data.startsWith('bud-upgrade:'); }
-export function isBudUpgradeList(data: string): boolean { return data === 'bud-upgrade-list'; }
-export function isBudStrain(data: string): boolean { return data.startsWith('bud-strain:'); }
-export function isBudStrainList(data: string): boolean { return data === 'bud-strain-list'; }
-export function isBudBuyStrain(data: string): boolean { return data.startsWith('bud-buystrain:'); }
-export function isBudCraft(data: string): boolean { return data.startsWith('bud-craft:'); }
-export function isBudCraftList(data: string): boolean { return data === 'bud-craft-list'; }
-export function isBudSellProduct(data: string): boolean { return data.startsWith('bud-sellproduct:'); }
-export function isBudProgress(data: string): boolean { return data === 'bud-progress'; }
-export function isBudMain(data: string): boolean { return data === 'bud-main'; }
-
 export function parseModelData(data: string): string { return data.slice(6); }
 export function parseModeData(data: string): string { return data.slice(5); }
 export function parseThinkingData(data: string): string { return data.slice(6); }
@@ -143,49 +128,32 @@ export function buildSessionList(sessions: ACPSessionInfo[], page: number): { te
   const pageItems = sessions.slice(start, start + PAGE_SIZE);
 
   if (pageItems.length === 0) {
-    kb.text("(no sessions)", "cancel").row();
+    kb.text("(aucune session)", "cancel").row();
   }
 
   for (const s of pageItems) {
     const title = s.title || s.sessionId.slice(0, 8);
-    const date = s.updatedAt ? new Date(s.updatedAt).toLocaleDateString() : "";
+    const date = s.updatedAt ? new Date(s.updatedAt).toLocaleDateString("fr-FR") : "";
     kb.text(`${title} ${date}`, `ses:${s.sessionId}`).row();
   }
 
-  const navRow: string[] = [];
-  if (page > 0) navRow.push("⬅️ Prev");
-  if (start + PAGE_SIZE < sessions.length) navRow.push("Next ➡️");
-  if (navRow.length > 0) {
-    if (navRow.length === 2) {
-      kb.text(navRow[0], `sespage:${page - 1}`).text(navRow[1], `sespage:${page + 1}`).row();
-    } else {
-      kb.text(navRow[0], navRow[0].includes("Prev") ? `sespage:${page - 1}` : `sespage:${page + 1}`).row();
-    }
+  const hasPrev = page > 0;
+  const hasNext = start + PAGE_SIZE < sessions.length;
+  if (hasPrev && hasNext) {
+    kb.text("⬅️ Précédente", `sespage:${page - 1}`).text("Suivante ➡️", `sespage:${page + 1}`).row();
+  } else if (hasPrev) {
+    kb.text("⬅️ Précédente", `sespage:${page - 1}`).row();
+  } else if (hasNext) {
+    kb.text("Suivante ➡️", `sespage:${page + 1}`).row();
   }
 
-  kb.text("❌ Cancel", "cancel");
+  kb.text("❌ Annuler", "cancel");
   return {
-    text: `📁 **Sessions** (page ${page + 1}/${Math.ceil(sessions.length / PAGE_SIZE) || 1}):`,
+    text: `📁 **Sessions** (page ${page + 1}/${Math.ceil(sessions.length / PAGE_SIZE) || 1}) :`,
     keyboard: kb,
   };
 }
 
 function escapeMenuText(text: string): string {
   return text.replace(/([_*[\]()~`>#+\-=|{}.!])/g, "\\$1");
-}
-
-// Game parse functions
-export function parseBudUpgrade(data: string): string { return data.slice(13); }
-export function parseBudStrain(data: string): string { return data.slice(11); }
-export function parseBudBuyStrain(data: string): string { return data.slice(15); }
-export function parseBudCraft(data: string): { productId: string; amount: number } {
-  const parts = data.slice(10).split(':');
-  return { productId: parts[0], amount: parseInt(parts[1] || '1', 10) };
-}
-export function parseBudSellProduct(data: string): { productId: string; amount: number } {
-  const parts = data.slice(16).split(':');
-  return { productId: parts[0], amount: parseInt(parts[1] || '1', 10) };
-}
-export function parseBudSell(data: string): number {
-  return data === 'bud-sell' ? 1 : parseInt(data.slice(10), 10);
 }
