@@ -44,6 +44,8 @@ interface StreamState {
 export interface FinalizeOptions {
   model?: string;
   cancelled?: boolean;
+  contextChars?: number;
+  contextLimit?: number;
 }
 
 /** opencode-style token formatting: 1.2M / 12K / 42 */
@@ -284,13 +286,34 @@ export class ResponseStreamer {
 
     await this.enqueue(async () => {
       if (!this.state) return;
+      logger.debug("[Stream] finalize: starting finalization");
 
-      // Final thinking render (live message holds the full reasoning).
-      // Direct call: we are already inside the queue, enqueueing again would deadlock.
-      await this.renderThinkingNow();
+      // Final thinking render (live message holds the full reasoning), removing stop keyboard.
+      if (this.state.hasShownThinking && this.state.thinkingRendered.trim() !== "") {
+        logger.debug("[Stream] finalize: rendering thinking");
+        const html = this.renderThinkingHtml(this.state);
+        if (this.state.progressMessageId) {
+          try {
+            await this.bot.api.editMessageText(this.chatId, this.state.progressMessageId, html, {
+              parse_mode: "HTML",
+            } as never);
+            logger.debug("[Stream] finalize: thinking edited");
+          } catch {
+            await this.sendHtml(html);
+          }
+        } else {
+          const mid = await this.sendHtml(html);
+          if (mid) this.state.progressMessageId = mid;
+        }
+      } else if (this.state.progressMessageId) {
+        // If there was a progress message without thinking, delete it or clear it
+        try { await this.bot.api.deleteMessage(this.chatId, this.state.progressMessageId); } catch { /* ignore */ }
+        this.state.progressMessageId = null;
+      }
 
       // Flush all accumulated response - downwards streaming (responseMessageId at bottom)
       if (this.state.accumulatedText.length > 0) {
+        logger.debug("[Stream] finalize: flushing response");
         const chunks = chunkText(this.state.accumulatedText, TEXT_LIMIT);
         if (this.state.responseMessageId) {
           // Already streaming downwards - edit final first chunk
@@ -317,15 +340,14 @@ export class ResponseStreamer {
       }
       this.state.toolMessageIds = [];
 
-      // Progress message becomes the run footer: ✅/⏹️ · model · duration · tokens · cost
-      const footer = buildFooter(duration, this.state.usage, opts);
-      if (this.state.progressMessageId) {
-        try {
-          await this.bot.api.editMessageText(this.chatId, this.state.progressMessageId, footer);
-          return;
-        } catch { /* message gone: fall through to a standalone footer */ }
-      }
-      this.bot.api.sendMessage(this.chatId, footer).catch(() => {});
+      // Footer sent as a separate clean status message at the bottom
+      logger.debug("[Stream] finalize: sending footer");
+      const footer = buildFooter(duration, this.state.usage, {
+        ...opts,
+        contextChars: opts?.contextChars ?? this.contextChars,
+      });
+      await this.sendHtml(footer);
+      logger.debug("[Stream] finalize: finished");
     });
   }
 
@@ -391,9 +413,16 @@ export function buildFooter(duration: string, usage: UsageData | null, opts?: Fi
   const parts: string[] = [];
   if (opts?.model) parts.push(`🧠 ${opts.model}`);
   if (duration) parts.push(`🕒 ${duration}`);
+  const limit = opts?.contextLimit ?? 200_000;
   if (usage) {
-    parts.push(`📊 ${formatTokenCount(usage.inputTokens)}→${formatTokenCount(usage.outputTokens)} tok`);
+    const totalTokens = usage.inputTokens + usage.outputTokens;
+    const usagePct = Math.min(100, Math.round((totalTokens / limit) * 100));
+    parts.push(`📊 ${usagePct}% · ${formatTokenCount(usage.inputTokens)}→${formatTokenCount(usage.outputTokens)} tok`);
     if (usage.cost > 0) parts.push(`💰 $${usage.cost.toFixed(2)}`);
+  }
+  if (opts?.contextChars && opts.contextChars > 0) {
+    const ctxPct = Math.min(100, Math.round((opts.contextChars / limit) * 100));
+    parts.push(`📐 ${ctxPct}% ctx`);
   }
   return parts.length > 0 ? `${prefix} ${parts.join(" · ")}` : prefix;
 }

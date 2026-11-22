@@ -89,38 +89,56 @@ import { PromptQueue, type QueuedPrompt } from "./queue.js";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function restartAcp(acpClient: AcpClient, sessionManager: SessionManager): Promise<boolean> {
-  acpClient.stop(true);
-  await sleep(1000);
-  await acpClient.start();
-  // initialize is idempotent (skip if already done by disconnectHandler)
+  const timeoutPromise = <T>(promise: Promise<T>, ms: number, desc: string): Promise<T> => {
+    return Promise.race([
+      promise,
+      new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`Timeout: ${desc}`)), ms))
+    ]);
+  };
+
   try {
-    await acpClient.initialize();
-  } catch {
-    // ACP crashed — wait for disconnectHandler auto-restart (max 12s)
-    const deadline = Date.now() + 12_000;
-    while (Date.now() < deadline) {
-      await sleep(500);
-      if (acpClient.isConnected()) break;
-    }
-    if (!acpClient.isConnected()) return false;
-    // disconnectHandler may have already called initialize — skip if so
+    acpClient.stop(true);
+    await sleep(1000);
+    await timeoutPromise(acpClient.start(), 15_000, "acpClient.start()");
+    
+    // initialize is idempotent (skip if already done by disconnectHandler)
     try {
-      await acpClient.initialize();
-    } catch {
-      return false;
+      await timeoutPromise(acpClient.initialize(), 15_000, "acpClient.initialize()");
+    } catch (initErr) {
+      logger.warn("[Bot] restartAcp initial initialize failed, waiting for reconnect:", initErr);
+      // ACP crashed — wait for disconnectHandler auto-restart (max 12s)
+      const deadline = Date.now() + 12_000;
+      while (Date.now() < deadline) {
+        await sleep(500);
+        if (acpClient.isConnected()) break;
+      }
+      if (!acpClient.isConnected()) return false;
+      try {
+        await timeoutPromise(acpClient.initialize(), 10_000, "acpClient.initialize() retry");
+      } catch {
+        return false;
+      }
     }
-  }
-  // Reload session on the new ACP server
-  const sid = sessionManager.currentSessionId;
-  if (sid) {
-    const cwd = sessionManager.current?.cwd || config.vibe.projectDir;
-    try {
-      await sessionManager.loadSession(sid, cwd);
-    } catch {
-      await sessionManager.createSession(cwd);
+    // Reload session on the new ACP server with timeout
+    const sid = sessionManager.currentSessionId;
+    if (sid) {
+      const cwd = sessionManager.current?.cwd || config.vibe.projectDir;
+      try {
+        await timeoutPromise(sessionManager.loadSession(sid, cwd), 10_000, "sessionManager.loadSession()");
+      } catch {
+        try {
+          await timeoutPromise(sessionManager.createSession(cwd), 10_000, "sessionManager.createSession()");
+        } catch (createErr) {
+          logger.error("[Bot] restartAcp session creation failed:", createErr);
+          return false;
+        }
+      }
     }
+    return true;
+  } catch (err) {
+    logger.error("[Bot] restartAcp timed out or failed:", err);
+    return false;
   }
-  return true;
 }
 
 export async function createBot(acpClient: AcpClient, sessionManager: SessionManager, todoManager?: TodoManager): Promise<Bot<Context>> {
@@ -130,6 +148,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   // is safe: the auto-updater reads it before restarting the process
   // (it must not restart mid-prompt).
   let busy = false;
+  let liveRefreshInterval: ReturnType<typeof setInterval> | null = null;
   // Prompts received while busy wait here instead of cancelling the running one
   const promptQueue = new PromptQueue();
   let lastPromptText: string | null = null;
@@ -153,9 +172,27 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   const toolCountWrapper = { n: 0 };
 
   // Active question state
-  let activeQuestion: { sessionId: string; qid: string; options: string[]; messageId: number | null; awaitingCustom: boolean } | null = null;
+  let activeQuestion: { sessionId: string; qid: string; options: string[]; messageId: number | null; pollId?: string; awaitingCustom: boolean } | null = null;
   let questionSeq = 0;
   const QUESTION_SKIP_PHRASE = "Passe cette question et continue avec ton meilleur jugement.";
+
+  bot.on("poll_answer", async (ctx) => {
+    if (!activeQuestion || !activeQuestion.pollId || ctx.pollAnswer.poll_id !== activeQuestion.pollId) return;
+    
+    const optionIndex = ctx.pollAnswer.option_ids[0];
+    if (optionIndex === undefined) return;
+
+    logger.info(`[Question] Poll answer for ${activeQuestion.qid}: option ${optionIndex}`);
+    
+    const answerText = activeQuestion.options[optionIndex];
+    if (answerText && activeQuestion.sessionId) {
+      logger.info(`[Question] Answering ${activeQuestion.qid} via poll with "${answerText.slice(0, 80)}"`);
+      acpClient.sendPrompt(activeQuestion.sessionId, answerText).catch((err) => {
+        logger.error("[Question] Failed to send answer:", err);
+      });
+      activeQuestion = null;
+    }
+  });
 
   // Pending file upload state
   let pendingUpload: string | null = null;
@@ -201,6 +238,14 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     changedFiles.clear();
     toolCountWrapper.n = 0;
     promptStartTime = Date.now();
+    if (liveRefreshInterval) { clearInterval(liveRefreshInterval); liveRefreshInterval = null; }
+    liveRefreshInterval = setInterval(() => {
+      if (!busy) return;
+      keyboardManager.updateContext(acpClient.contextChars, acpClient.contextMessages);
+      keyboardManager.refreshKeyboard();
+      const now = Date.now();
+      if (now - lastUsagePaintAt > 2_000) { lastUsagePaintAt = now; void updatePinnedMessage(); }
+    }, 2_000);
     await updatePinnedMessage();
 
     // Streaming message with an abort button
@@ -244,6 +289,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       promptGeneration++;
       acpClient.cancelPrompt(sid);
       responseStreamer.abort();
+      if (liveRefreshInterval) { clearInterval(liveRefreshInterval); liveRefreshInterval = null; }
       busy = false;
       botRuntime.busy = false;
       progressChatId = null;
@@ -290,13 +336,15 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     lines.push(`Mode : ${mode} · Thinking : ${thinking}`);
 
     if (contextChars > 0) {
-      const pct = Math.round((contextChars / 200_000) * 100);
+      const pct = Math.min(100, Math.round((contextChars / 200_000) * 100));
       let ctxLine = `Contexte : ${formatTokenCount(contextChars)} / 200K (${pct}%)`;
       if (contextMessages > 0) ctxLine += ` · ${contextMessages} msg`;
       lines.push(ctxLine);
     }
     if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
-      let usageLine = `Tokens : ${formatTokenCount(usage.inputTokens)} in · ${formatTokenCount(usage.outputTokens)} out`;
+      const totalTokens = usage.inputTokens + usage.outputTokens;
+      const usagePct = Math.min(100, Math.round((totalTokens / 200_000) * 100));
+      let usageLine = `Usage : ${usagePct}% · ${formatTokenCount(usage.inputTokens)} in · ${formatTokenCount(usage.outputTokens)} out`;
       if (usage.cost > 0) usageLine += ` · $${usage.cost.toFixed(2)}`;
       lines.push(usageLine);
     }
@@ -359,7 +407,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     const usage = responseStreamer.usage;
     const lines: string[] = ["📊 Contexte"];
     if (contextChars > 0) {
-      const pct = Math.round((contextChars / 200_000) * 100);
+      const pct = Math.min(100, Math.round((contextChars / 200_000) * 100));
       lines.push(`Contexte : ${formatTokenCount(contextChars)} / 200K (${pct}%)${contextMessages > 0 ? ` · ${contextMessages} msg` : ""}`);
     }
     if (usage && (usage.inputTokens > 0 || usage.outputTokens > 0)) {
@@ -471,7 +519,6 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
         case "model": await modelHandler(sessionManager)(ctx); return;
         case "mode": await modeHandler(sessionManager)(ctx); return;
         case "thinking": await thinkingHandler(sessionManager)(ctx); return;
-        case "files": await filesHandler(sessionManager)(ctx); return;
         case "context": await contextStatusReply(ctx); return;
       }
     }
@@ -606,11 +653,12 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     if (prefix) effectiveText = `${prefix}\n\n${effectiveText}`;
     let recovered = false;
     try {
-      // Auto-compact if context exceeds threshold - fixed to not modify session title and not block
-      const AUTO_COMPACT_THRESHOLD = 180_000;
+      // Auto-compact before the context window fills up (opencode-style: ~80%)
+      const AUTO_COMPACT_THRESHOLD = 160_000;
       if (acpClient.contextChars > AUTO_COMPACT_THRESHOLD) {
         const prevTitle = sessionManager.getSession(sid)?.title;
         logger.info(`[Compact] Auto-compact triggered: ${acpClient.contextChars} chars > ${AUTO_COMPACT_THRESHOLD}`);
+        await ctx.reply("🧹 Contexte élevé — compactage automatique en cours…").catch(() => {});
         isCompacting = true;
         try {
           await acpClient.sendPrompt(sid,
@@ -648,7 +696,10 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       const curSession = sessionManager.getSession(sid);
       const curModel = curSession?.models?.currentModelId;
 
-      await responseStreamer.finalize(toolSummary, durationStr, { model: curModel });
+      await responseStreamer.finalize(toolSummary, durationStr, {
+        model: curModel,
+        contextChars: acpClient.contextChars,
+      });
 
       // Phase 3b: upload written files as documents
       if (progressChatId) {
@@ -854,6 +905,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     } finally {
       stopTyping?.();
       if (!recovered && generation >= promptGeneration) {
+        if (liveRefreshInterval) { clearInterval(liveRefreshInterval); liveRefreshInterval = null; }
         busy = false;
         botRuntime.busy = false;
         progressChatId = null;
@@ -1073,6 +1125,17 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   });
 
   // === ACP NOTIFICATIONS ===
+  acpClient.onContextUpdate((chars, messages) => {
+    responseStreamer.contextChars = chars;
+    keyboardManager.updateContext(chars, messages);
+    keyboardManager.refreshKeyboard();
+    const now = Date.now();
+    if (now - lastUsagePaintAt > 2_000) {
+      lastUsagePaintAt = now;
+      void updatePinnedMessage();
+    }
+  });
+
   acpClient.onMessage((msg) => {
     handleAcpNotification(msg, bot, (t) => { progressText += t; }, (p) => {
       // Clear previous timeout
@@ -1093,34 +1156,58 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
         }, 600_000); // 10 minutes
       }
     }, toolCallMap, changedFiles, toolCountWrapper, (sessionId: string, questionText: string, options: string[]) => {
-      // Interactive question — show inline menu
+      // Interactive question — show inline menu and native Telegram poll
       const qid = `q${++questionSeq}`;
       const menu = buildQuestionMenu(qid, questionText, options);
       const chatId = config.telegram.allowedUserId;
       activeQuestion = { sessionId, qid, options, messageId: null, awaitingCustom: false };
+      
+      // Send native Telegram poll if options are available
+      if (options.length >= 2 && options.length <= 10) {
+        bot.api.sendPoll(chatId, questionText.slice(0, 300), options.map(o => o.slice(0, 100)), {
+          is_anonymous: false,
+          type: "regular",
+        }).catch((err) => {
+          logger.warn("[Question] Failed to send native poll:", err);
+        });
+      }
+
       bot.api.sendMessage(chatId, menu.text, { parse_mode: "Markdown", reply_markup: menu.keyboard }).then((sent) => {
         if (activeQuestion && activeQuestion.qid === qid) activeQuestion.messageId = sent.message_id;
       }).catch(() => {});
     }, (text) => {
       if (isCompacting) return;
       responseStreamer.contextChars = acpClient.contextChars;
+      keyboardManager.updateContext(acpClient.contextChars, acpClient.contextMessages);
+      keyboardManager.refreshKeyboard();
+      const now = Date.now();
+      if (now - lastUsagePaintAt > 2_000) { lastUsagePaintAt = now; void updatePinnedMessage(); }
       responseStreamer.appendResponse(text);
     }, (text) => {
       if (isCompacting) return;
       responseStreamer.contextChars = acpClient.contextChars;
+      keyboardManager.updateContext(acpClient.contextChars, acpClient.contextMessages);
+      keyboardManager.refreshKeyboard();
+      const now = Date.now();
+      if (now - lastUsagePaintAt > 2_000) { lastUsagePaintAt = now; void updatePinnedMessage(); }
       responseStreamer.appendThinking(text);
     }, (usage) => {
       responseStreamer.setUsage(usage);
       keyboardManager.updateUsage(usage.inputTokens, usage.outputTokens, usage.cost);
+      keyboardManager.updateContext(acpClient.contextChars, acpClient.contextMessages);
       keyboardManager.refreshKeyboard();
       // Live pinned repaint (throttled): tokens/context visible mid-run
       const now = Date.now();
-      if (now - lastUsagePaintAt > 8_000) {
+      if (now - lastUsagePaintAt > 2_000) {
         lastUsagePaintAt = now;
         void updatePinnedMessage();
       }
     }, (icon, label) => {
       responseStreamer.addToolEntry(icon, label);
+      keyboardManager.updateContext(acpClient.contextChars, acpClient.contextMessages);
+      keyboardManager.refreshKeyboard();
+      const now = Date.now();
+      if (now - lastUsagePaintAt > 2_000) { lastUsagePaintAt = now; void updatePinnedMessage(); }
     }).catch((err) => {
       logger.error("[Bot] notification error:", err);
     });

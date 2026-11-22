@@ -120,10 +120,9 @@ describe("KeyboardManager", () => {
     km.buildKeyboard();
     expect(lastKeyboardTexts()).toEqual([
       "🧠 glm-5.3-flash",
-      "📊 12K / 200K (6%)",
+      "📊 Ctx 6% · Usg 0%",
       "⚙️ code",
       "💭 high",
-      "📁 Fichiers",
     ]);
   });
 
@@ -131,7 +130,7 @@ describe("KeyboardManager", () => {
     const km = makeKm();
     km.updateModel("mistral-large");
     km.buildKeyboard();
-    expect(lastKeyboardTexts()[1]).toBe("📊 0 / 200K (0%)");
+    expect(lastKeyboardTexts()[1]).toBe("📊 Ctx 0% · Usg 0%");
   });
 
   it("should use the shared context limit constant", () => {
@@ -144,7 +143,7 @@ describe("KeyboardManager", () => {
     expect(mapReplyKeyboardText("📊 12K / 200K (6%)")).toBe("context");
     expect(mapReplyKeyboardText("⚙️ code")).toBe("mode");
     expect(mapReplyKeyboardText("💭 high")).toBe("thinking");
-    expect(mapReplyKeyboardText("📁 Fichiers")).toBe("files");
+    expect(mapReplyKeyboardText("📁 Fichiers")).toBeNull(); // files button removed
     // Trim-tolerant
     expect(mapReplyKeyboardText("  🧠 glm-5.3-flash ")).toBe("model");
   });
@@ -155,7 +154,7 @@ describe("KeyboardManager", () => {
     expect(mapReplyKeyboardText("")).toBeNull();
   });
 
-  it("refreshKeyboard should send a debounced self-deleting sync message", async () => {
+  it("refreshKeyboard should send a debounced sync message and keep it until replaced", async () => {
     const km = makeKm();
     km.updateModel("glm-5.3-flash");
     km.updateContext(12_000, 14);
@@ -172,8 +171,16 @@ describe("KeyboardManager", () => {
     expect(bot.api.sendMessage.mock.calls[0][2].reply_markup).toBeDefined();
     expect(bot.api.sendMessage.mock.calls[0][2].disable_notification).toBe(true);
 
-    // Marker deleted once the keyboard reached Telegram
-    await vi.advanceTimersByTimeAsync(3_000);
+    // No auto-delete timer: marker stays until replaced (avoids keyboard disappearing).
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(bot.api.deleteMessage).not.toHaveBeenCalled();
+
+    // Next sync replaces the previous marker.
+    bot.api.sendMessage.mockResolvedValue({ message_id: 43 });
+    km.updateModel("glm-5.4");
+    km.refreshKeyboard();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(2);
     expect(bot.api.deleteMessage).toHaveBeenCalledWith(12345, 42);
   });
 

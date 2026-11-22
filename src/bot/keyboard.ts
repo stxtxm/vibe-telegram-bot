@@ -1,14 +1,13 @@
 import { Keyboard, type Bot, type Context } from "grammy";
 import { logger } from "../utils/logger.js";
 
-const UPDATE_DEBOUNCE_MS = 2_000;
-const MIN_REFRESH_INTERVAL_MS = 10_000;
-const EPHEMERAL_DELETE_MS = 3_000;
+const UPDATE_DEBOUNCE_MS = 1_500;
+const MIN_REFRESH_INTERVAL_MS = 3_000;
 
 // Assumed context window when vibe-acp does not report one.
 export const CONTEXT_LIMIT_CHARS = 200_000;
 
-export type ReplyKeyboardAction = "model" | "mode" | "thinking" | "files" | "context";
+export type ReplyKeyboardAction = "model" | "mode" | "thinking" | "context";
 
 // Buttons carry live values (current model, context usage, mode, thinking) so
 // the persistent keyboard doubles as a status display, opencode-telegram-bot
@@ -19,7 +18,6 @@ const ACTION_PREFIXES: [string, ReplyKeyboardAction][] = [
   ["📊", "context"],
   ["⚙", "mode"],
   ["💭", "thinking"],
-  ["📁", "files"],
 ];
 
 /** Map raw message text to a reply-keyboard action (prefix match). */
@@ -51,6 +49,7 @@ export class KeyboardManager {
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSentLabels: string | null = null;
   private lastRefreshAt = 0;
+  private lastSyncMessageId: number | null = null;
 
   constructor(bot: Bot<Context>, chatId: number) {
     this.bot = bot;
@@ -99,6 +98,11 @@ export class KeyboardManager {
    * Telegram already shows these labels, so a standalone refresh is redundant. */
   absorbKeyboard(): void {
     this.lastSentLabels = this.labelsSignature();
+    if (this.lastSyncMessageId !== null) {
+      const prevId = this.lastSyncMessageId;
+      this.lastSyncMessageId = null;
+      this.bot.api.deleteMessage(this.chatId, prevId).catch(() => {});
+    }
   }
 
   private formatTokenCount(n: number): string {
@@ -108,8 +112,19 @@ export class KeyboardManager {
   }
 
   private contextLabel(): string {
-    const pct = Math.round((this.state.contextChars / CONTEXT_LIMIT_CHARS) * 100);
-    return `📊 ${this.formatTokenCount(this.state.contextChars)} / ${this.formatTokenCount(CONTEXT_LIMIT_CHARS)} (${pct}%)`;
+    const ctxPct = Math.min(100, Math.round((this.state.contextChars / CONTEXT_LIMIT_CHARS) * 100));
+    const totalTokens = this.state.inputTokens + this.state.outputTokens;
+    const usgPct = Math.min(100, Math.round((totalTokens / CONTEXT_LIMIT_CHARS) * 100));
+    return `📊 Ctx ${ctxPct}% · Usg ${usgPct}%`;
+  }
+
+  get contextPercent(): number {
+    return Math.min(100, Math.round((this.state.contextChars / CONTEXT_LIMIT_CHARS) * 100));
+  }
+
+  get usagePercent(): number {
+    const total = this.state.inputTokens + this.state.outputTokens;
+    return Math.min(100, Math.round((total / CONTEXT_LIMIT_CHARS) * 100));
   }
 
   private labelsSignature(): string {
@@ -119,7 +134,6 @@ export class KeyboardManager {
       this.contextLabel(),
       `⚙️ ${s.currentMode}`,
       `💭 ${s.currentThinking}`,
-      "📁 Fichiers",
     ]);
   }
 
@@ -128,7 +142,6 @@ export class KeyboardManager {
     const kb = new Keyboard();
     kb.text(`🧠 ${s.currentModel}`).text(this.contextLabel()).row();
     kb.text(`⚙️ ${s.currentMode}`).text(`💭 ${s.currentThinking}`).row();
-    kb.text("📁 Fichiers").row();
     return kb.resized().persistent();
   }
 
@@ -140,15 +153,29 @@ export class KeyboardManager {
    * persistent keyboard without waiting for the next reply. Skipped when the
    * labels were already sent (attach or previous sync) or refreshed recently. */
   refreshKeyboard(): void {
-    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    // Don't reset a pending debounce - continuous streaming would starve updates.
+    if (this.debounceTimer) return;
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
       const signature = this.labelsSignature();
       if (signature === this.lastSentLabels) return;
-      if (Date.now() - this.lastRefreshAt < MIN_REFRESH_INTERVAL_MS) return;
-      this.lastRefreshAt = Date.now();
+      const now = Date.now();
+      if (this.lastRefreshAt > 0 && now - this.lastRefreshAt < MIN_REFRESH_INTERVAL_MS) {
+        // Retry after the remaining interval so the update isn't lost.
+        const wait = MIN_REFRESH_INTERVAL_MS - (now - this.lastRefreshAt);
+        this.debounceTimer = setTimeout(() => {
+          this.debounceTimer = null;
+          this.refreshKeyboard();
+        }, wait);
+        return;
+      }
+      this.lastRefreshAt = now;
+      const prevLabels = this.lastSentLabels;
       this.lastSentLabels = signature;
-      void this.sendKeyboardUpdate();
+      void this.sendKeyboardUpdate().catch(() => {
+        // Allow retry on next refresh if send failed
+        if (this.lastSentLabels === signature) this.lastSentLabels = prevLabels;
+      });
     }, UPDATE_DEBOUNCE_MS);
   }
 
@@ -161,17 +188,21 @@ export class KeyboardManager {
 
   private async sendKeyboardUpdate(): Promise<void> {
     try {
+      const prevId = this.lastSyncMessageId;
       const msg = await this.bot.api.sendMessage(this.chatId, "⌨️", {
         reply_markup: this.getKeyboard(),
         disable_notification: true,
       });
-      // The reply keyboard persists after deletion; the marker is only there
-      // to push the new labels to the client.
-      setTimeout(() => {
-        this.bot.api.deleteMessage(this.chatId, msg.message_id).catch(() => {});
-      }, EPHEMERAL_DELETE_MS);
+      this.lastSyncMessageId = msg.message_id;
+      // Delete the previous sync marker (keep only the latest keyboard-bearing message).
+      if (prevId !== null) {
+        this.bot.api.deleteMessage(this.chatId, prevId).catch(() => {});
+      }
+      // Keep the latest marker until replaced to avoid keyboard disappearing on
+      // clients that drop the reply keyboard when the carrier message is deleted.
     } catch (e) {
       logger.warn("[Keyboard] Failed to sync keyboard:", e);
+      throw e;
     }
   }
 }

@@ -166,6 +166,7 @@ function makeAcp() {
     onMessage: vi.fn((listener: (msg: unknown) => void) => {
       listeners.push(listener);
     }),
+    onContextUpdate: vi.fn(),
     contextChars: 0,
     contextMessages: 0,
   };

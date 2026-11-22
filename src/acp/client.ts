@@ -8,6 +8,7 @@ import type { JsonRpcResponse, JsonRpcNotification } from "./protocol.js";
 
 type MessageHandler = (msg: JsonRpcResponse | JsonRpcNotification) => void;
 type DisconnectHandler = () => void;
+type ContextUpdateHandler = (chars: number, messages: number) => void;
 
 const REQUEST_TIMEOUT = 0; // 0 = disabled (no timeout on ACP requests)
 
@@ -33,12 +34,14 @@ export class AcpClient {
   private _skipNextAutoRestart = false;
   private _initialized = false;
   private _suppressNotifications = 0;
+  private contextUpdateHandler: ContextUpdateHandler | null = null;
 
   get contextChars(): number { return this._contextChars; }
   get contextMessages(): number { return this._contextMessages; }
 
   onMessage(h: MessageHandler) { this.msgHandler = h; }
   onDisconnect(h: DisconnectHandler) { this.disconnectHandler = h; }
+  onContextUpdate(h: ContextUpdateHandler) { this.contextUpdateHandler = h; }
 
   async start(): Promise<void> {
     // Clear stale stderr from previous ACP instance
@@ -90,6 +93,9 @@ export class AcpClient {
         if (charsMatch) this._contextChars = parseInt(charsMatch[1], 10);
         const msgMatch = t.match(/nb_context_messages['"}]?\s*[:=]\s*(\d+)/);
         if (msgMatch) this._contextMessages = parseInt(msgMatch[1], 10);
+        if (charsMatch || msgMatch) {
+          this.contextUpdateHandler?.(this._contextChars, this._contextMessages);
+        }
       }
     });
 
