@@ -2,7 +2,8 @@ import { Bot, type Context, InlineKeyboard, InputFile } from "grammy";
 import { config } from "../config.js";
 import { logger } from "../utils/logger.js";
 import { promises as fs } from 'node:fs';
-import { dirname, basename, join } from 'node:path';
+import { dirname, basename, join, resolve as resolvePath } from 'node:path';
+import { homedir } from 'node:os';
 import type { AcpClient } from "../acp/client.js";
 import { SessionManager } from "../acp/session.js";
 import { TodoManager } from "../todo.js";
@@ -464,7 +465,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   bot.command("plan", planHandler(sessionManager));
   bot.command("sessions", sessionsHandler(sessionManager));
   bot.command("files", filesHandler(sessionManager));
-  bot.command("cd", wrap(cdHandler(sessionManager)));
+  bot.command("cd", wrap(cdHandler(sessionManager, keyboardManager, () => { void updatePinnedMessage(); })));
   bot.command("pwd", pwdHandler(sessionManager));
   bot.command("close", closeHandler(acpClient, sessionManager));
   bot.command("abort", async (ctx) => {
@@ -1253,7 +1254,11 @@ function filesHandler(sm: SessionManager) {
   };
 }
 
-function cdHandler(sm: SessionManager) {
+function cdHandler(
+  sm: SessionManager,
+  km?: { updateCwd: (cwd: string) => void },
+  onSessionChanged?: () => void,
+) {
   return async (ctx: Context) => {
     const sid = sm.currentSessionId;
     if (!sid) {
@@ -1287,12 +1292,16 @@ function cdHandler(sm: SessionManager) {
     // Change directory => create a new session in that directory (option B)
     try {
       const session = sm.getSession(sid);
-      let resolvedPath: string;
-      if (pathArg.startsWith('/')) {
-        resolvedPath = pathArg;
-      } else {
-        resolvedPath = join(session?.cwd || config.vibe.projectDir, pathArg);
+      const base = session?.cwd || config.vibe.projectDir;
+      // Expand a leading ~ to the user home, then resolve to an absolute path
+      // (path.join would NOT treat a later absolute arg as absolute).
+      let expanded = pathArg;
+      if (expanded === '~' || expanded.startsWith('~/')) {
+        expanded = join(homedir(), expanded.slice(1));
+      } else if (expanded.startsWith('~')) {
+        expanded = join(homedir(), expanded.slice(1));
       }
+      const resolvedPath = resolvePath(base, expanded);
       const stats = await fs.stat(resolvedPath);
       if (!stats.isDirectory()) {
         await ctx.reply(`❌ \`${resolvedPath}\` n'est pas un dossier`, { parse_mode: "Markdown" });
@@ -1300,8 +1309,11 @@ function cdHandler(sm: SessionManager) {
       }
       await sm.createSession(resolvedPath);
       const s = sm.current;
+      const newCwd = s?.cwd || resolvedPath;
+      km?.updateCwd(newCwd);
+      onSessionChanged?.();
       await ctx.reply(
-        `✅ **Nouvelle session créée**\n📍 Dossier : \`${s?.cwd || resolvedPath}\``,
+        `✅ **Nouvelle session créée**\n📍 Dossier : \`${newCwd}\``,
         { parse_mode: "Markdown" },
       );
     } catch (err) {

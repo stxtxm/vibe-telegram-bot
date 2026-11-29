@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { InlineKeyboard } from 'grammy';
 import { listDirectory, formatFileSize } from '../utils/fs.js';
 import type { SessionManager } from '../acp/session.js';
@@ -167,12 +168,13 @@ export async function changeDirectory(
   const session = sessionManager.getSession(sessionId);
   if (!session) throw new Error("Session introuvable");
 
-  let resolvedPath: string;
-  if (newPath.startsWith('/')) {
-    resolvedPath = newPath;
-  } else {
-    resolvedPath = join(session.cwd || '/', newPath);
+  let expanded = newPath;
+  if (expanded === '~' || expanded.startsWith('~/') || expanded.startsWith('~')) {
+    expanded = join(homedir(), expanded.slice(1));
   }
+  const base = session.cwd || '/';
+  // resolve() treats an absolute second arg as absolute; join() would not.
+  const resolvedPath = resolve(base, expanded);
 
   const stats = await fs.stat(resolvedPath);
   if (!stats.isDirectory()) {
