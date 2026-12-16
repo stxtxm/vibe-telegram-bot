@@ -199,7 +199,7 @@ export class AcpClient {
     logger.info("[ACP] initialize");
     const r = await this.request("initialize", {
       protocolVersion: 1, clientCapabilities: {},
-      clientInfo: { name: "vibe-telegram-bot", version: "0.1.0" },
+      clientInfo: { name: "vibe-telegram-bot", version: "0.1.1" },
     });
     this._initialized = true;
     logger.info("[ACP] initialized");
