@@ -554,7 +554,7 @@ describe("câblage FIFO de createBot", () => {
       expect(acp.stop).toHaveBeenCalledWith(true);
       expect(acp.start).toHaveBeenCalled();
       expect(acp.initialize).toHaveBeenCalled();
-      expect(sm.loadSession).toHaveBeenCalledWith("session-1", "/project");
+      expect(sm.loadSession).toHaveBeenCalledWith("session-1", "/project", { silent: true });
 
       const sent = h.api.sendMessage.mock.calls.map(([, text]) => text).join("\n");
       expect(sent).toContain("Erreur d'authentification");
@@ -604,7 +604,7 @@ describe("câblage FIFO de createBot", () => {
     acp.resolvers.shift()?.(new Error("Session not found"));
 
     await vi.waitFor(() => expect(acp.prompts).toHaveLength(2), { timeout: 4000 });
-    expect(sm.loadSession).toHaveBeenCalledWith("session-1", "/project");
+    expect(sm.loadSession).toHaveBeenCalledWith("session-1", "/project", { silent: true });
     expect(sm.createSession).not.toHaveBeenCalled();
     expect(acp.prompts[1]).toEqual({ sessionId: "session-1", text: "premier" });
 
@@ -627,7 +627,7 @@ describe("câblage FIFO de createBot", () => {
     acp.resolvers.shift()?.(new Error("Session not found"));
 
     await vi.waitFor(() => expect(acp.prompts).toHaveLength(2), { timeout: 4000 });
-    expect(sm.loadSession).toHaveBeenCalledWith("session-1", "/project");
+    expect(sm.loadSession).toHaveBeenCalledWith("session-1", "/project", { silent: true });
     expect(sm.createSession).toHaveBeenCalledWith("/project");
     // La relance doit utiliser l'identifiant de la nouvelle session.
     expect(acp.prompts[1]).toEqual({ sessionId: "session-2", text: "premier" });

@@ -89,7 +89,20 @@ import { PromptQueue, type QueuedPrompt } from "./queue.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function restartAcp(acpClient: AcpClient, sessionManager: SessionManager): Promise<boolean> {
+// Single in-flight ACP restart: concurrent /reauth, key-paste or auth-error
+// retries share one restart instead of racing each other (and each reloading
+// the session twice). Prompts wait for it before hitting the fresh ACP.
+let acpRestartInFlight: Promise<boolean> | null = null;
+
+function restartAcp(acpClient: AcpClient, sessionManager: SessionManager): Promise<boolean> {
+  if (acpRestartInFlight) return acpRestartInFlight;
+  acpRestartInFlight = doRestartAcp(acpClient, sessionManager).finally(() => {
+    acpRestartInFlight = null;
+  });
+  return acpRestartInFlight;
+}
+
+async function doRestartAcp(acpClient: AcpClient, sessionManager: SessionManager): Promise<boolean> {
   const timeoutPromise = <T>(promise: Promise<T>, ms: number, desc: string): Promise<T> => {
     return Promise.race([
       promise,
@@ -125,7 +138,9 @@ async function restartAcp(acpClient: AcpClient, sessionManager: SessionManager):
     if (sid) {
       const cwd = sessionManager.current?.cwd || config.vibe.projectDir;
       try {
-        await timeoutPromise(sessionManager.loadSession(sid, cwd), 10_000, "sessionManager.loadSession()");
+        // silent: session/load replays the whole history as notifications;
+        // without it the replay floods the streamer with old tool calls.
+        await timeoutPromise(sessionManager.loadSession(sid, cwd, { silent: true }), 10_000, "sessionManager.loadSession()");
       } catch {
         try {
           await timeoutPromise(sessionManager.createSession(cwd), 10_000, "sessionManager.createSession()");
@@ -638,6 +653,12 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       stopTyping?.();
       return;
     }
+    // A prompt arriving during an ACP restart would hit a server whose session
+    // is not loaded yet ("Session not found" → history replay). Wait for it.
+    if (acpRestartInFlight) {
+      logger.info("[Prompt] Waiting for ACP restart to finish before sending...");
+      await acpRestartInFlight.catch(() => false);
+    }
     // Clean up input text — trim whitespace, collapse excessive newlines
     const cleanText = text.trim().replace(/\n{3,}/g, '\n\n').replace(/[ \t]+$/gm, '');
     let effectiveText = cleanText;
@@ -731,6 +752,16 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
         return;
       }
 
+      const stderr = acpClient.getRecentStderr?.() || "";
+      if (stderr) logger.warn("[Bot] ACP stderr during error:\n" + stderr.slice(-1000));
+
+      // Kill the active stream (progress message, flush timers) so the error
+      // paths below never leave a stale streamer that replay notifications
+      // would render as Telegram messages. A concurrent-prompt rejection must
+      // leave the running prompt's stream untouched.
+      const isConcurrentError = msg.includes("Concurrent prompts") || msg.includes("already busy") || stderr.includes("Concurrent");
+      if (!isConcurrentError) responseStreamer.abort();
+
       // Send accumulated progress before error message
       if (progressText) {
         for (const chunk of splitMessage(progressText.slice(0, 4000))) {
@@ -742,9 +773,6 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       if (progressChatId && progressMessageId) {
         bot.api.editMessageText(progressChatId, progressMessageId, "❌ **Erreur**").catch(() => {});
       }
-
-      const stderr = acpClient.getRecentStderr?.() || "";
-      if (stderr) logger.warn("[Bot] ACP stderr during error:\n" + stderr.slice(-1000));
 
       // Payment / subscription error — do NOT retry, surface directly (opencode-style)
       const isPaymentError = msg.includes("402") || msg.toLowerCase().includes("payment required") || msg.toLowerCase().includes("subscription") || stderr.toLowerCase().includes("payment required") || stderr.toLowerCase().includes("subscription");
@@ -818,7 +846,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       const recoveryCwd = sessionManager.current?.cwd || config.vibe.projectDir;
       if (msg.includes("Session not found")) {
         try {
-          await sessionManager.loadSession(sid, recoveryCwd);
+          await sessionManager.loadSession(sid, recoveryCwd, { silent: true });
           // The loadSession may replay old agent_message_chunk notifications into
           // the streamer — kill the stale stream and start fresh for the retry
           responseStreamer.abort();
@@ -1050,7 +1078,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       try {
         if (s) {
           const cwd = s.cwd || config.vibe.projectDir;
-          await sessionManager.loadSession(selectSid, cwd);
+          await sessionManager.loadSession(selectSid, cwd, { silent: true });
           const title = s.title || selectSid.slice(0, 8);
           await ctx.editMessageText(`✅ **Session active :** \`${title}\``, { parse_mode: "Markdown" });
           updatePinnedMessage();
@@ -1177,7 +1205,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
         if (activeQuestion && activeQuestion.qid === qid) activeQuestion.messageId = sent.message_id;
       }).catch(() => {});
     }, (text) => {
-      if (isCompacting) return;
+      if (isCompacting || !busy) return;
       responseStreamer.contextChars = acpClient.contextChars;
       keyboardManager.updateContext(acpClient.contextChars, acpClient.contextMessages);
       keyboardManager.refreshKeyboard();
@@ -1185,7 +1213,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
       if (now - lastUsagePaintAt > 2_000) { lastUsagePaintAt = now; void updatePinnedMessage(); }
       responseStreamer.appendResponse(text);
     }, (text) => {
-      if (isCompacting) return;
+      if (isCompacting || !busy) return;
       responseStreamer.contextChars = acpClient.contextChars;
       keyboardManager.updateContext(acpClient.contextChars, acpClient.contextMessages);
       keyboardManager.refreshKeyboard();
@@ -1204,6 +1232,7 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
         void updatePinnedMessage();
       }
     }, (icon, label) => {
+      if (isCompacting || !busy) return;
       responseStreamer.addToolEntry(icon, label);
       keyboardManager.updateContext(acpClient.contextChars, acpClient.contextMessages);
       keyboardManager.refreshKeyboard();

@@ -142,7 +142,7 @@ async function main(): Promise<void> {
       if (sid) {
         const cwd = sessionManager.current?.cwd || config.vibe.projectDir;
         try {
-          await sessionManager.loadSession(sid, cwd);
+          await sessionManager.loadSession(sid, cwd, { silent: true });
           logger.info(`[Session] Reloaded after reconnect: ${sid.slice(0, 8)}...`);
         } catch {
           logger.warn(`[Session] Reload failed after reconnect, creating new`);
@@ -202,7 +202,7 @@ async function main(): Promise<void> {
   let sessionOk = false;
   for (const cand of candidates.slice(0, 6)) {
     try {
-      await sessionManager.loadSession(cand.sessionId, cand.cwd || config.vibe.projectDir);
+      await sessionManager.loadSession(cand.sessionId, cand.cwd || config.vibe.projectDir, { silent: true });
       logger.info(`[Session] Restored session ${cand.sessionId.slice(0, 8)}... (active before restart)`);
       sessionOk = true;
       break;
@@ -223,7 +223,7 @@ async function main(): Promise<void> {
           continue;
         }
         try {
-          await sessionManager.loadSession(remote.sessionId, dir);
+          await sessionManager.loadSession(remote.sessionId, dir, { silent: true });
           logger.info(`[Session] Restored most recent remote session ${remote.sessionId.slice(0, 8)}...`);
           sessionOk = true;
           break;

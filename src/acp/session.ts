@@ -69,47 +69,66 @@ export class SessionManager {
     }
   }
 
+  private tmpSeq = 0;
+  private writeQueues = new Map<string, Promise<void>>();
+
+  /** Serialize read-modify-write operations per file (history is read then
+   *  written; concurrent loads must not lose entries). */
+  private enqueueWrite(file: string, fn: () => Promise<void>): Promise<void> {
+    const prev = this.writeQueues.get(file) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    this.writeQueues.set(file, next.catch(() => {}));
+    return next;
+  }
+
   private async atomicWrite(file: string, content: string): Promise<void> {
-    const tmp = `${file}.tmp`;
+    // Unique temp name: concurrent writes to the same file (e.g. two session
+    // loads racing during a restart) must not rename each other's temp file.
+    const tmp = `${file}.tmp.${process.pid}.${++this.tmpSeq}`;
     await fs.writeFile(tmp, content);
     await fs.rename(tmp, file);
   }
 
   private async saveLastSession(): Promise<void> {
     if (!this.currentId) return;
-    try {
-      await fs.mkdir(DATA_DIR, { recursive: true });
-      const s = this.sessions.get(this.currentId);
-      const data: PersistedSession = {
-        sessionId: this.currentId,
-        cwd: s?.cwd || "",
-        title: s?.title,
-      };
-      await this.atomicWrite(LAST_SESSION_FILE, JSON.stringify(data, null, 2));
-    } catch (err) {
-      logger.warn("[Session] Failed to persist session:", err);
-    }
+    await this.enqueueWrite(LAST_SESSION_FILE, async () => {
+      if (!this.currentId) return;
+      try {
+        await fs.mkdir(DATA_DIR, { recursive: true });
+        const s = this.sessions.get(this.currentId);
+        const data: PersistedSession = {
+          sessionId: this.currentId,
+          cwd: s?.cwd || "",
+          title: s?.title,
+        };
+        await this.atomicWrite(LAST_SESSION_FILE, JSON.stringify(data, null, 2));
+      } catch (err) {
+        logger.warn("[Session] Failed to persist session:", err);
+      }
+    });
   }
 
   private async recordSessionHistory(id: string): Promise<void> {
-    try {
-      await fs.mkdir(DATA_DIR, { recursive: true });
-      let history: PersistedSession[] = [];
+    await this.enqueueWrite(SESSION_HISTORY_FILE, async () => {
       try {
-        const raw = await fs.readFile(SESSION_HISTORY_FILE, "utf-8");
-        const parsed: unknown = JSON.parse(raw);
-        if (Array.isArray(parsed)) history = parsed as PersistedSession[];
-      } catch {
-        // Fresh history
+        await fs.mkdir(DATA_DIR, { recursive: true });
+        let history: PersistedSession[] = [];
+        try {
+          const raw = await fs.readFile(SESSION_HISTORY_FILE, "utf-8");
+          const parsed: unknown = JSON.parse(raw);
+          if (Array.isArray(parsed)) history = parsed as PersistedSession[];
+        } catch {
+          // Fresh history
+        }
+        const s = this.sessions.get(id);
+        history = history.filter((h) => h?.sessionId !== id);
+        history.unshift({ sessionId: id, cwd: s?.cwd || "", title: s?.title });
+        if (history.length > SESSION_HISTORY_MAX) history = history.slice(0, SESSION_HISTORY_MAX);
+        await this.atomicWrite(SESSION_HISTORY_FILE, JSON.stringify(history, null, 2));
+      } catch (err) {
+        logger.warn("[Session] Failed to record session history:", err);
       }
-      const s = this.sessions.get(id);
-      history = history.filter((h) => h?.sessionId !== id);
-      history.unshift({ sessionId: id, cwd: s?.cwd || "", title: s?.title });
-      if (history.length > SESSION_HISTORY_MAX) history = history.slice(0, SESSION_HISTORY_MAX);
-      await this.atomicWrite(SESSION_HISTORY_FILE, JSON.stringify(history, null, 2));
-    } catch (err) {
-      logger.warn("[Session] Failed to record session history:", err);
-    }
+    });
   }
 
   get currentSessionId(): string | null {
