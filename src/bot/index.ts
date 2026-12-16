@@ -451,7 +451,10 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
   });
 
   // === COMMANDS ===
-  bot.api.setMyCommands([
+  // A Telegram network hiccup here must not crash the whole bot (unhandled
+  // rejection kills Node): commands stay registered from the previous run and
+  // are retried on the next startup.
+  await bot.api.setMyCommands([
     { command: "start", description: "Créer une session Vibe" },
     { command: "model", description: "Changer de modèle IA" },
     { command: "mode", description: "Changer de mode d'agent" },
@@ -471,7 +474,9 @@ export async function createBot(acpClient: AcpClient, sessionManager: SessionMan
     { command: "reauth", description: "Reconnecter la clé Mistral" },
     { command: "setkey", description: "Définir la clé Mistral" },
     { command: "plan", description: "Passer en mode plan" },
-  ]);
+  ]).catch((err) => {
+    logger.warn("[Bot] setMyCommands failed (Telegram network?):", err instanceof Error ? err.message : String(err));
+  });
 
   bot.command("start", wrap(startHandler(sessionManager, keyboardManager)));
   bot.command("model", modelHandler(sessionManager));
